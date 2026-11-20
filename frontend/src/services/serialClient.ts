@@ -19,7 +19,7 @@ const RETRY_MS = 1500
  */
 const RETRY_BUSY_MS = 7000
 
-/** 单口探测时长：有线 USB，主控收到 Ping 最迟下一拍（10ms）就回 Pong，120ms 足够 */
+/** 单口探测时长：有线 USB，主控 rx_task 收到 Ping 即回 Pong，120ms 是纯保守余量 */
 const PROBE_TIMEOUT_MS = 120
 
 /**

@@ -3,6 +3,7 @@
 
 #include "my_main.h"
 #include "Control_func.h"
+#include "communication.h"
 
 #define PRESS(obj) []() { (obj).pressed(); }
 #define RELEASE(obj) []() { (obj).released(); }
@@ -25,6 +26,11 @@ extern Control_key key_reduce;
 extern Control_key key_back;
 extern Control_key key_shift;
 extern Control_key key_remote;
+
+// 按键表（0x03 目录）：index 只允许尾部追加，上位机按 index 保存键盘绑定。
+// 表定义在 key_set.cpp，与逻辑按键对象放一起。
+extern KEY_ITEM key_table[];
+extern const uint8_t key_table_count;
 
 // 屏幕按钮对象
 extern Screen_Button button1;

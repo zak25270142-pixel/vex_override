@@ -16,6 +16,13 @@ Control_key key_back;
 Control_key key_shift;
 Control_key key_remote;
 
+// 按键表（0x03 目录 / 0x06 事件）：index 只允许尾部追加，重排会让上位机已保存的键盘绑定错位。
+// 当前只开放遥控开关：PC 可切「摇杆控车 / 摇杆操作菜单」，与按屏幕 button3 等价。
+KEY_ITEM key_table[] = {
+    {"遥控开关", PRESS(key_remote), RELEASE(key_remote), false},
+};
+const uint8_t key_table_count = sizeof(key_table) / sizeof(key_table[0]);
+
 Screen_Button button1(nullptr); // 暂不关联逻辑键，且不可用
 Screen_Button button2(nullptr);
 Screen_Button button3(nullptr);

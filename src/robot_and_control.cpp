@@ -258,8 +258,6 @@ static const VALUE_TYPE cmd_ui8_4f_type[] = {type_uint8_t, type_float, type_floa
 static const struct __attribute__((packed))
 {
     uint8_t group_min, group_max;
-    // 必须 min/max 交错：协议约定的字节流是 {min1,max1,min2,max2,...}，
-    // 写成两组数组会变成 {min1..min4,max1..max4}，上位机读到的每个范围都是(min,min)。
     float v0_min, v0_max, v1_min, v1_max, v2_min, v2_max, v3_min, v3_max;
 } range_group_volt = {0, 1, -12.0f, 12.0f, -12.0f, 12.0f, -12.0f, 12.0f, -12.0f, 12.0f};
 

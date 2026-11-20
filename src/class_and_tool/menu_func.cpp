@@ -58,7 +58,7 @@ void MENU::print_value(int32_t y, void *ptr, VALUE_TYPE type, const char *unit, 
         if (unit != nullptr)
         {
             uint8_t ulen = strlen(unit);
-            list_copy2(str_buffer, unit, len, 0, ulen);
+            memcpy(str_buffer + len, unit, ulen);
             len += ulen;
         }
         str_buffer[STR_BUF_SIZE - 1] = '\0';

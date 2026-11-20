@@ -120,7 +120,7 @@ communication.cpp
 
 工程里要做的三件事
 
-**① 定义自己的三张表（内容随便，格式固定）**
+**① 定义自己的表（内容随便，格式固定；按键表可为空）**
 
 ```cpp
 // 调参：const，data_ptr 指向可写变量
@@ -155,7 +155,8 @@ const CMD_ITEM my_cmds[] = {
 USB_Comm comm(
     my_tunable,  (uint8_t)(sizeof(my_tunable)/sizeof(my_tunable[0])),
     my_monitor,  (uint8_t)(sizeof(my_monitor)/sizeof(my_monitor[0])),
-    my_cmds,     (uint8_t)(sizeof(my_cmds)/sizeof(my_cmds[0]))  // 没有就传 nullptr, 0
+    my_cmds,     (uint8_t)(sizeof(my_cmds)/sizeof(my_cmds[0])),  // 没有就传 nullptr, 0
+    my_keys,     (uint8_t)(sizeof(my_keys)/sizeof(my_keys[0]))   // 按键表，没有就传 nullptr, 0
 );
 
 // 初始化里：
@@ -173,6 +174,6 @@ rx_ev.broadcast();
 // 主循环约 10ms 一次
 void loop_10ms() {
     // ... 其它业务
-    comm.tx_tick();   // 唯一写串口的地方：Pong / 回显 / 目录批 / 监控推送
+    comm.tx_tick();   // tx 侧写串口：目录批 / 监控推送 / 传完通知（rx_task 用独立的 rx_frame 收到即回）
 }
 ```

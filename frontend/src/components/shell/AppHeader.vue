@@ -59,27 +59,6 @@
       title="后端地址，只填 IP:端口 即可（首尾自动补）；改完点「连接」生效，清空恢复默认"
       @change="onBackendUrlChange"
     />
-    <input
-      class="backend-url"
-      type="number"
-      :min="MAX_PAYLOAD_MIN"
-      :max="MAX_PAYLOAD_CAP"
-      style="width: 96px"
-      :value="loadPrefs().maxPayload"
-      title="单帧 payload 上限（字节），需 ≥ 后端 config.json 的 max_payload；留空恢复默认 4096"
-      @change="onMaxPayloadChange"
-    />
-    <input
-      class="backend-url"
-      type="number"
-      min="0"
-      max="255"
-      style="width: 80px"
-      :value="loadPrefs().frameHead"
-      title="帧头字节（十进制，0xA5=165）；与后端 config.json 的 frame_head 一致"
-      @change="onFrameHeadChange"
-    />
-
     <!-- 自动连接：打开页面 / 断线后自动重连已授权的串口设备 -->
     <label class="demo-switch" title="打开页面或断线后自动重连已授权串口（首次需手动选口授权）">
       <input type="checkbox" :checked="autoConnect" @change="onAutoConnectChange" />
@@ -131,17 +110,15 @@ import {
   desktopView,
   diagOpen,
   pickPort,
+  serialBlockedText,
   serialSupported,
   setAccessMode,
   setAutoConnect,
   setBackendUrl,
   setDesktopView,
-  setFrameHeadPref,
-  setFramePayloadLimit,
   statusText,
   toggleConnect,
 } from '@/stores/globle'
-import { loadPrefs, MAX_PAYLOAD_CAP, MAX_PAYLOAD_MIN, FRAME_HEAD_DEFAULT } from '@/services/persist'
 import DiagnosticsDialog from '@/components/shell/DiagnosticsDialog.vue'
 import Segmented from '@/components/common/Segmented.vue'
 import logoUrl from '@/assets/hdu-vex-logo.jpg'
@@ -154,7 +131,7 @@ const accessOptions = computed(() => [
     disabled: !serialSupported.value,
     title: serialSupported.value
       ? 'Web Serial 直连 V5 User 口'
-      : '当前浏览器不支持 Web Serial，请用 Chrome / Edge',
+      : serialBlockedText.value,
   },
   { label: '后端', value: 'backend', title: '经 Python backend 中转，可与测试脚本共存' },
   { label: '演示', value: 'demo', title: '无硬件时用内置模拟数据源走通全链路' },
@@ -169,14 +146,6 @@ function onAccessChange(i: number): void {
 
 function onBackendUrlChange(e: Event): void {
   setBackendUrl((e.target as HTMLInputElement).value)
-}
-function onMaxPayloadChange(e: Event): void {
-  const raw = (e.target as HTMLInputElement).value.trim()
-  setFramePayloadLimit(raw === '' ? MAX_PAYLOAD_CAP : Number(raw))
-}
-function onFrameHeadChange(e: Event): void {
-  const raw = (e.target as HTMLInputElement).value.trim()
-  setFrameHeadPref(raw === '' ? FRAME_HEAD_DEFAULT : Number(raw))
 }
 
 function onAutoConnectChange(e: Event): void {

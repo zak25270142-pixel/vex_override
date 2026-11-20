@@ -14,6 +14,7 @@ uint16_t USB_Comm::cmd_payload_len(uint8_t cmd)
     case Request_Tunable: // 目录请求带1B长度前缀（[len][index...]），长度运行时才知
     case Request_Monitor:
     case Request_Command:
+    case Request_KeyDir:
         return CMD_WAIT_LEN;
     case Ping:
         return 0;
@@ -21,6 +22,8 @@ uint16_t USB_Comm::cmd_payload_len(uint8_t cmd)
         return 2; // [index][tag]，tag 为位域；bit7=0 即退订
     case Set_Tunable:
         return 9; // [index][value×8B]，定长，实际宽度由下位机按表里类型取
+    case Key_Event:
+        return 2; // [index][state]，1=按下 0=抬起
     }
 
     // 动作命令：payload长度=各字段类型宽度之和（紧凑排列，无填充）
@@ -36,63 +39,36 @@ uint16_t USB_Comm::cmd_payload_len(uint8_t cmd)
 // 再在外部传入的命令表里线性找同index项。表最多32条，每帧只查一次，遍历成本可忽略。
 const CMD_ITEM *USB_Comm::find_cmd(uint8_t cmd) const
 {
-    if (cmd < CMD_BASE || cmd >= CMD_BASE + cmd_count)
+    if (cmd < CMD_BASE || cmd >= CMD_BASE + tables[CMD].count)
         return nullptr;
     return &cmd_items[cmd - CMD_BASE];
 }
 
-// 其余成员都在头文件声明处用类内初始化给了初值，构造函数只剩三张表的指针/项数
-// 必须由外部传入，没别的活可干。
+// 其余成员都在头文件声明处用类内初始化给了初值，构造函数只接四张表的数据源/项数，
+// 并把每张表的目录回执命令字补齐。
 USB_Comm::USB_Comm(const MENU_ITEM *tunable, uint8_t tunable_len,
                    MENU_ITEM *monitor, uint8_t monitor_len,
-                   const CMD_ITEM *cmds, uint8_t cmd_len)
-    : tunable_items(tunable), tunable_count(tunable_len),
-    monitor_items(monitor), monitor_count(monitor_len),
-    cmd_items(cmds), cmd_count(cmd_len)
+                   const CMD_ITEM *cmds, uint8_t cmd_len,
+                   KEY_ITEM *keys, uint8_t key_len)
+    : tunable_items(tunable), monitor_items(monitor), cmd_items(cmds), key_items(keys)
 {
+    tables[TUN].count = tunable_len;
+    tables[TUN].req_cmd = Request_Tunable;
+    tables[MON].count = monitor_len;
+    tables[MON].req_cmd = Request_Monitor;
+    tables[CMD].count = cmd_len;
+    tables[CMD].req_cmd = Request_Command;
+    tables[KEY].count = key_len;
+    tables[KEY].req_cmd = Request_KeyDir;
 }
 
 void USB_Comm::init()
 {
     // 打开User Port原始FIFO：一个描述符同时收发。
-    // 实测O_NONBLOCK在V5 newlib上不生效，read是阻塞式的——rx_task本就是专职
-    // 接收的独立任务，挂起等数据不占CPU，正好合适，所以这里也不指望非阻塞。
     usb_fd = open("/dev/serial1", O_RDWR);
 }
 
-// 一个类型在帧里占几个字节。宽度必须和枚举类型的真实内存宽度严格一致，
-// 发送时按这个宽度从变量地址开始读，给错宽度会读到相邻内存的垃圾数据。
-uint8_t USB_Comm::value_size(VALUE_TYPE type)
-{
-    switch (type)
-    {
-    case type_uint8_t:
-    case type_int8_t:
-    case type_bool:
-    case type_on_off:
-        return 1;
-    case type_uint16_t:
-    case type_int16_t:
-        return 2;
-    case type_uint32_t:
-    case type_int32_t:
-    case type_float:
-        return 4;
-    case type_uint64_t:
-    case type_int64_t:
-    case type_double:
-        return 8;
-    case type_color:
-        return 3; // 颜色只传RGB三个分量
-    default:
-        return 0; // str、other不可发
-    }
-}
-
 // 把参数当前值序列化到发送缓冲。
-// 参数out要由调用方保证至少有value_size(type)字节的空间。
-// 返回实际写入的字节数，调用方据此推进缓冲位置。
-// GETTER：data_ptr 为 MenuFloatGetter，只走 float 小端（监控电机遥测约定）。
 uint8_t USB_Comm::append_value(uint8_t *out, const MENU_ITEM &item)
 {
     if (item.is_getter())
@@ -107,8 +83,6 @@ uint8_t USB_Comm::append_value(uint8_t *out, const MENU_ITEM &item)
     {
     case type_color:
     {
-        // 菜单里颜色按0xRRGGBB存在一个32位整数里（见vex::color），
-        // 拆成红、绿、蓝三个字节，按人看十六进制颜色值的顺序发出
         uint32_t rgb = *(const uint32_t *)item.data_ptr;
         out[0] = (rgb >> 16) & 0xFF; // R 高字节
         out[1] = (rgb >> 8) & 0xFF;  // G 中字节
@@ -131,8 +105,7 @@ uint8_t USB_Comm::append_value(uint8_t *out, const MENU_ITEM &item)
     }
 }
 
-// 把帧里的值写回参数变量，是append_value的逆过程。
-// in指向帧payload中value的起点（定长8B区域），实际只按类型读需要的字节数。
+// 把帧里的值写回参数变量，append_value的逆过程。
 void USB_Comm::write_value(const uint8_t *in, const MENU_ITEM &item)
 {
     switch (item.data_type)
@@ -140,7 +113,7 @@ void USB_Comm::write_value(const uint8_t *in, const MENU_ITEM &item)
     case type_color:
     {
         // 三字节RGB合回菜单使用的0xRRGGBB整数（与append_value拆解顺序严格对应）
-        uint32_t rgb = ((uint32_t)in[0] << 16) | ((uint32_t)in[1] << 8) | in[2];
+        uint32_t rgb = (in[0] << 16) | (in[1] << 8) | in[2];
         *(uint32_t *)item.data_ptr = rgb;
         break;
     }
@@ -160,8 +133,7 @@ void USB_Comm::write_value(const uint8_t *in, const MENU_ITEM &item)
     }
 }
 
-// 封帧发出：调用方已把payload直接拼在成员缓冲tx_frame[2]开始的位置，
-// 这里只补帧头、命令字和校验，再整帧write到/dev/serial1（USB User Port）。
+// 封帧发出：调用方已把 payload 拼在 tx_frame[2] 起，这里补帧头、命令字和校验，再整帧 write。
 void USB_Comm::send_frame(uint8_t cmd, uint16_t len)
 {
     tx_frame[0] = FRAME_HEAD;
@@ -171,283 +143,278 @@ void USB_Comm::send_frame(uint8_t cmd, uint16_t len)
         xor_sum ^= tx_frame[2 + i]; // 每来一个数据字节就异或进去
     tx_frame[2 + len] = xor_sum;    // payload后面紧跟校验
     if (usb_fd >= 0)
-        write(usb_fd, tx_frame, len + 3); // /dev/serial1原始通道直出，无CRLF翻译
-}
-
-// 发目录的一批共n项，一项一帧：idx=nullptr时按表内下标[off, off+n)连续取（全量拉取）；
-// 非空时按idx[off..off+n)寻址（补发，下标在请求时已校验）。str/other照发（值宽0，
-// 帧到单位段即止）：index空间必须稠密，上位机才能拿OK里的总项数对照出缺失的是哪几项。
-// 目录由tx_tick分多个10ms拍发完，避免一次性write几百项时长时间占用发送任务。
-// 直接在成员tx_frame里拼帧，不再用临时payload数组中转，省一次栈空间和拷贝：
-//   [A5][Cmd]由send_frame补，
-//   [index][类型][tag][名字长度][名字][单位长度][单位][当前值]在这里写
-void USB_Comm::send_dir_batch(const MENU_ITEM *items, uint8_t count, uint8_t cmd, const uint8_t *idx,
-                              uint8_t off, uint8_t n)
-{
-    for (uint8_t k = 0; k < n; k++)
     {
-        uint8_t i = idx != nullptr ? idx[off + k] : off + k; // 补发按列表寻址，全量按连续区间
-        if (i >= count)
-            continue; // 越界容错（请求时已校验，正常不会发生）
-        const MENU_ITEM &item = items[i];
-
-        uint8_t vlen = value_size(item.data_type); // str/other为0：不返回值字节
-        uint8_t name_len = (uint8_t)strlen(item.Chinese_name);
-
-        if (name_len > DIR_NAME_MAX)
-            name_len = DIR_NAME_MAX; // 名称基本在30字节以下
-
-        // 单位可能没填（nullptr或空串），统一发成长度0的单位段
-        uint8_t unit_len = item.unit != nullptr ? (uint8_t)strlen(item.unit) : 0;
-        if (unit_len > UNIT_MAX)
-            unit_len = UNIT_MAX;
-
-        tx_frame[2] = i;                       // 用原数组下标当编号
-        tx_frame[3] = (uint8_t)item.data_type; // 上位机据此知道后面的值占几字节
-        tx_frame[4] = (uint8_t)item.tag;       // 位域：SUB/FAST/GETTER/KIND
-        tx_frame[5] = name_len;                // 名字字节数，上位机读完名字正好对齐到单位段
-        memcpy(&tx_frame[6], item.Chinese_name, name_len);
-        tx_frame[6 + name_len] = unit_len; // 单位字节数，0表示无单位
-        if (unit_len > 0)
-            memcpy(&tx_frame[7 + name_len], item.unit, unit_len);
-        append_value(&tx_frame[7 + name_len + unit_len], item); // 零宽值不写字节
-        send_frame(cmd, 5 + name_len + unit_len + vlen);
+        write(usb_fd, tx_frame, len + 3); // /dev/serial1原始通道直出，无CRLF翻译
+        can_use -= len + 3; // 组好包后按整帧长扣账，不预计算能发多少
     }
 }
 
-// 发动作命令目录的一批共n条：idx=nullptr时按注册序取[off, off+n)这连续几条（全量）；
-// 非空时按idx[off..off+n)寻址（补发，下标在请求时已校验）。一条拼一帧。
-// 帧payload: [内容长度2B][命令字][tag][命令名长][命令名][参数量]([字段类型][字段名长][字段名])×N[bit7=1时:(min,max)×参数量]
-// 头这2B长度是给上位机省事的：本帧长度要沿字段走查、还要按各字段类型累加 min/max 宽度
-// 才能算出来，让上位机再实现一遍这套走查纯属折磨。带上长度后它收2B就能定帧长。
-void USB_Comm::send_cmd_dir_batch(const uint8_t *idx, uint8_t off, uint8_t n)
+// 组一帧目录项并发出
+uint16_t USB_Comm::send_one_column(Table kind, uint8_t index)
 {
-    for (uint8_t k = 0; k < n; k++)
+    switch (kind)
     {
-        uint8_t slot = idx != nullptr ? idx[off + k] : off + k; // 补发按列表寻址，全量按注册序
-        if (slot >= cmd_count)
-            continue; // 越界容错（请求时已校验，正常不会发生）
-        const CMD_ITEM *item = &cmd_items[slot];
-
-        // pos用16位：范围数组按上限7参数展开时payload可能超255，uint8会回绕发坏帧
-        uint16_t pos = 4; // payload前2B留给内容长度，内容从tx_frame[4]起，最后pos-2是payload总长
-        tx_frame[pos++] = CMD_BASE + slot;
-        // bit7按ranges是否为空自动置位，上位机据此判断字段后有没有min/max数组
-        tx_frame[pos++] = item->ranges != nullptr
-            ? (CMD_ITEM::if_range | item->tag)
-            : item->tag;
-
-        uint8_t name_len = (uint8_t)strlen(item->name);
-        if (name_len > CMD_NAME_MAX)
-            name_len = CMD_NAME_MAX;
-        tx_frame[pos++] = name_len;
+    case TUN:
+    case MON:
+    {
+        const MENU_ITEM *items;
+        uint8_t post_cmd;
+        if (kind == TUN)
+        {
+            items = tunable_items;
+            post_cmd = Post_Tunable_Directory;
+        }
+        else
+        {
+            items = monitor_items;
+            post_cmd = Post_Monitor_Directory;
+        }
+        const MENU_ITEM &item = items[index];
+        uint8_t vlen = value_size(item.data_type); // str/other 为 0
+        uint8_t name_len = strlen(item.Chinese_name);
+        if (name_len > DIR_NAME_MAX) name_len = DIR_NAME_MAX;
+        uint8_t unit_len = item.unit != nullptr ? strlen(item.unit) : 0;
+        if (unit_len > UNIT_MAX) unit_len = UNIT_MAX;
+        tx_frame[2] = index;
+        tx_frame[3] = item.data_type;
+        tx_frame[4] = item.tag;
+        tx_frame[5] = name_len;
+        memcpy(&tx_frame[6], item.Chinese_name, name_len);
+        tx_frame[6 + name_len] = unit_len;
+        if (unit_len > 0)
+            memcpy(&tx_frame[7 + name_len], item.unit, unit_len);
+        append_value(&tx_frame[7 + name_len + unit_len], item);
+        uint16_t len = 5 + name_len + unit_len + vlen;
+        send_frame(post_cmd, len);
+        return len + 3;
+    }
+    case CMD:
+    {
+        const CMD_ITEM *item = &cmd_items[index];
+        uint16_t pos = 4; // 前 2B 留给内容长度，内容从 tx_frame[4] 起
+        tx_frame[pos] = CMD_BASE + index;
+        pos++;
+        tx_frame[pos] = item->ranges != nullptr ? (CMD_ITEM::if_range | item->tag) : item->tag;
+        pos++;
+        uint8_t name_len = strlen(item->name);
+        if (name_len > CMD_NAME_MAX) name_len = CMD_NAME_MAX;
+        tx_frame[pos] = name_len;
+        pos++;
         memcpy(&tx_frame[pos], item->name, name_len);
         pos += name_len;
-
-        tx_frame[pos++] = item->field_count; // 参数量
+        tx_frame[pos] = item->field_count;
+        pos++;
         for (uint8_t f = 0; f < item->field_count; f++)
         {
-            tx_frame[pos++] = (uint8_t)item->data_type[f];
-            uint8_t flen = (uint8_t)strlen(item->field_name[f]);
-            if (flen > CMD_FIELD_MAX)
-                flen = CMD_FIELD_MAX;
-            tx_frame[pos++] = flen;
+            tx_frame[pos] = item->data_type[f];
+            pos++;
+            uint8_t flen = strlen(item->field_name[f]);
+            if (flen > CMD_FIELD_MAX) flen = CMD_FIELD_MAX;
+            tx_frame[pos] = flen;
+            pos++;
             memcpy(&tx_frame[pos], item->field_name[f], flen);
             pos += flen;
         }
-        // ranges非空：字段描述后紧跟[min1,max1,min2,max2,...]，每个值与该字段同类型、
-        // 同宽度（value_size），不再一律 4B float——uint8_t 编号的范围就得是 1B。
         if (item->ranges != nullptr)
         {
             const uint8_t *raw = reinterpret_cast<const uint8_t *>(item->ranges);
-            uint16_t src = 0; // 源字节流已消费数：各字段宽度不同，只能按 value_size 逐段推进
+            uint16_t src = 0;
             for (uint8_t f = 0; f < item->field_count; f++)
             {
-                const uint8_t sz = value_size(item->data_type[f]); // str/other 为 0：无范围
-                memcpy(&tx_frame[pos], &raw[src], sz);             // min
-                pos += sz;
-                src += sz;
+                const uint8_t sz = value_size(item->data_type[f]);
+                memcpy(&tx_frame[pos], &raw[src], sz); // min
+                pos += sz; src += sz;
                 memcpy(&tx_frame[pos], &raw[src], sz); // max
-                pos += sz;
-                src += sz;
+                pos += sz; src += sz;
             }
         }
-        // 回写内容长度（不含这两个长度字节本身），小端
-        const uint16_t content_len = pos - 4;
-        tx_frame[2] = content_len & 0xFFu;
-        tx_frame[3] = content_len >> 8;
-        send_frame(Post_CMD_Directory, pos - 2);
+        const uint16_t content = pos - 4;
+        tx_frame[2] = content & 0xFFu;
+        tx_frame[3] = content >> 8;
+        uint16_t len = pos - 2;
+        send_frame(Post_CMD_Directory, len);
+        return len + 3;
     }
+    case KEY:
+    {
+        const KEY_ITEM &item = key_items[index];
+        uint8_t name_len = strlen(item.name);
+        if (name_len > KEY_NAME_MAX) name_len = KEY_NAME_MAX;
+        tx_frame[2] = index;
+        tx_frame[3] = name_len;
+        memcpy(&tx_frame[4], item.name, name_len);
+        uint16_t len = 2 + name_len;
+        send_frame(Post_Key_Directory, len);
+        return len + 3;
+    }
+    }
+    return 0;
+}
+
+void USB_Comm::send_column(uint16_t budget)
+{
+    if (budget == 0 || budget > MAX_TX)
+        return;
+    // 全量 burst：按 TUN → MON → CMD → KEY 优先级，一拍拍一张表，发完补"传完通知"
+    for (uint8_t k = 0; k < 4; k++)
+    {
+        if (tables[k].need_tx == 0)
+            continue;
+        while (1)
+        {
+            uint8_t index = tables[k].count - tables[k].need_tx;
+            budget -= send_one_column((Table)k, index);
+            tables[k].need_tx--;
+            if (tables[k].need_tx == 0)
+            {
+                send_response(tables[k].req_cmd, ok);
+                budget -= 6;
+                return;
+            }
+            if (budget == 0 || budget > MAX_TX)
+                return;
+        }
+    }
+    // 增量池：最大 ptr = 栈顶段末，次大 = 该段起点；一次扫描同时取前两名
+    Table top = TUN;
+    uint8_t max_ptr = 0, mid_ptr = 0;
+    for (uint8_t k = 0; k < 4; k++)
+    {
+        if (tables[k].tx_ptr > max_ptr)
+        {
+            mid_ptr = max_ptr; // 原最大降为次大
+            max_ptr = tables[k].tx_ptr;
+            top = (Table)k;
+        }
+        else if (tables[k].tx_ptr > mid_ptr)
+            mid_ptr = tables[k].tx_ptr;
+    }
+    if (max_ptr == 0)
+        return;
+    while (1)
+    {
+        budget -= send_one_column(top, request_index_buf[tables[top].tx_ptr - 1]); // 段尾 LIFO
+        tables[top].tx_ptr--;
+        if (tables[top].tx_ptr == mid_ptr)
+        {
+            send_response(tables[top].req_cmd, ok);
+            budget -= 6;
+            tables[top].tx_ptr = 0;
+            return;
+        }
+        if (budget == 0 || budget > MAX_TX)
+            return;
+    }
+}
+
+// 校验并登记一次目录请求。全量绝对优先：到达时作废本表增量段；增量先校验长度/下标，
+// 再查在途与池空间。返回 RespStatus；info 回填附加信息
+// （长度超限=REQ_BUF_CAP，池满=池空余；在途回 busy、成功与下标越界不写）。
+// 池里只存下标；四段天然由 tables[].tx_ptr 切出 [0:A)[A:B)[B:C)[C:D)。
+uint8_t USB_Comm::request_register(uint8_t len, const uint8_t *p, Table t, uint8_t *info)
+{
+    if (len > REQ_BUF_CAP)
+    {
+        *info = REQ_BUF_CAP;
+        return reject_info;
+    }
+    for (uint8_t i = 0; i < len; i++)
+        if (p[i] >= tables[t].count)
+            return index_error;
+    if (len == 0)
+    {// 全量重发整表（段起点靠"比自己小的
+        if (tables[t].tx_ptr != 0)
+        {// 先作废本表增量段：池必须保持紧密排布
+            uint8_t fill = 0;
+            for (uint8_t k = 0; k < 4; k++)
+                if (tables[k].tx_ptr > fill)
+                    fill = tables[k].tx_ptr;
+            uint8_t start = 0;
+            for (uint8_t k = 0; k < 4; k++)
+                if (k != t && tables[k].tx_ptr < tables[t].tx_ptr && tables[k].tx_ptr > start)
+                    start = tables[k].tx_ptr;
+            uint8_t bytes = tables[t].tx_ptr - start;
+            if (fill > tables[t].tx_ptr)
+                memmove(&request_index_buf[start], &request_index_buf[tables[t].tx_ptr], fill - tables[t].tx_ptr);
+            for (uint8_t k = 0; k < 4; k++)
+                if (k != t && tables[k].tx_ptr > tables[t].tx_ptr)
+                    tables[k].tx_ptr -= bytes;
+            tables[t].tx_ptr = 0;
+        }
+        tables[t].need_tx = tables[t].count;
+        return ok;
+    }
+    uint8_t fill = 0; // 池已占用 = 最大段末
+    for (uint8_t k = 0; k < 4; k++)
+        if (tables[k].tx_ptr > fill)
+            fill = tables[k].tx_ptr;
+    if (tables[t].need_tx != 0 || tables[t].tx_ptr != 0)
+        return busy; // 全量/本表增量在途：设备忙，重发无意义
+    if (fill + len > REQ_BUF_CAP)
+    {
+        *info = REQ_BUF_CAP - fill;
+        return retry_info; // 池暂时放不下：回池空余，上位机等池空出来再重发
+    }
+    memcpy(&request_index_buf[fill], p, len);
+    tables[t].tx_ptr = fill + len;
+    return ok;
 }
 
 // 只合并上位机的订阅/速率位，保留本机 GETTER 与 KIND（及预留位）
 static uint8_t merge_subscribe_tag(uint8_t old_tag, uint8_t incoming)
 {
-    const uint8_t host_bits = MENU_TAG_SUB | MENU_TAG_FAST;
-    return (incoming & host_bits) | (old_tag & ~host_bits);
+    return (incoming & 0b11000000) | (old_tag & 0b00111111);
 }
 
-// 池当前可放的下标数：REQ_BUF_CAP - 最大段末尾（池里只放下标，1 个下标 1B）。
-// 回执 info[0] 用它告诉上位机"还能放几个"，上位机据此决定立即重发还是等待。
-uint8_t USB_Comm::req_buf_free() const
+// 处理一张表的目录请求：登记（全量/增量）+ 立即回执；批量下发由 send_column 在 tx_tick 里做。
+// rx_payload = [len][index...]，len 是下标个数，0 表示全量；整段原样回显，超长由 send_response 截到 64B。
+void USB_Comm::handle_column_request(Table t)
 {
-    uint8_t fill = tun_tx_ptr > mon_tx_ptr ? tun_tx_ptr : mon_tx_ptr;
-    if (cmd_tx_ptr > fill)
-        fill = cmd_tx_ptr;
-    return REQ_BUF_CAP - fill;
-}
-
-// 作废一张表的增量段。池必须保持紧密排布（段起点靠"比自己小的最大 ptr"推出），
-// 所以不能只把目标 ptr 清零：要把后续段 memmove 前移、同步减它们的 ptr。
-void USB_Comm::drop_increment(uint8_t &tx_ptr)
-{
-    uint8_t *const all[3] = {&tun_tx_ptr, &mon_tx_ptr, &cmd_tx_ptr};
-    uint8_t *const self = &tx_ptr;
-    uint8_t start = 0, fill = 0;
-    for (uint8_t k = 0; k < 3; k++)
+    uint8_t info = 0; // 登记失败回执的 1B 附加信息，由 request_register 回填
+    uint8_t count = rx_payload[0];
+    uint8_t status = request_register(count, &rx_payload[1], t, &info);
+    if (status != ok)
     {
-        if (*all[k] > fill)
-            fill = *all[k];
-        if (all[k] != self && *all[k] < tx_ptr && *all[k] > start)
-            start = *all[k];
+        // info 长度由 status 的 bit5/低5位决定，这里只给内容指针，长度传 0
+        send_response(rx_cmd, status, rx_payload, rx_len, &info, 0);
+        return;
     }
-    uint8_t bytes = tx_ptr - start;
-    if (fill > tx_ptr)
-        memmove(&req_idx_buf[start], &req_idx_buf[tx_ptr], fill - tx_ptr);
-    for (uint8_t k = 0; k < 3; k++)
-        if (all[k] != self && *all[k] > tx_ptr)
-            *all[k] -= bytes;
-    tx_ptr = 0;
+    if (count == 0)
+        send_response(rx_cmd, ok_info, rx_payload, rx_len, &tables[t].count, 1);
+    else
+        send_response(rx_cmd, ok, rx_payload, rx_len);
+    if (tables[t].need_tx == 0 && tables[t].tx_ptr == 0)
+        send_response(rx_cmd, ok); // 空表：无burst可发，立即确认
 }
 
-// 校验目录补发列表：下标不越界、单段最多 REQ_BUF_CAP 个下标（池里无长度前缀）。
-bool USB_Comm::req_list_ok(const uint8_t *p, uint8_t len, uint8_t count)
+// 电平边沿 → 回调：只有 level 真正改变才触发
+static void set_key_level(KEY_ITEM &item, bool new_level)
 {
-    if (len == 0)
-        return true;
-    if (len > REQ_BUF_CAP)
-        return false;
-    for (uint8_t i = 0; i < len; i++)
-        if (p[i] >= count)
-            return false;
-    return true;
+    if (item.level == new_level)
+        return;
+    item.level = new_level;
+    if (new_level)
+        item.on_press();
+    else
+        item.on_release();
 }
 
-// 登记一次目录请求。全量绝对优先：到达时作废本表增量段；全量在途 / 本表增量在途时
-// 拒绝增量；池放不下回"需补发"（上位机按 info 的空余量等待重发）。
-// 池里只存下标；三段天然由三个 tx_ptr 切出 [0:A)[A:B)[B:C)。
-uint8_t USB_Comm::req_register(uint8_t len, const uint8_t *p, uint8_t count,
-                               uint8_t &need_tx, uint8_t &tx_ptr)
-{
-    if (len == 0)
-    {
-        if (tx_ptr != 0)
-            drop_increment(tx_ptr); // 全量会重发整表，增量补的那几项没意义
-        need_tx = count;
-        return ok;
-    }
-    if (need_tx != 0 || tx_ptr != 0)
-        return reject_in_flight;
-    uint8_t fill = REQ_BUF_CAP - req_buf_free();
-    if ((uint16_t)fill + len > REQ_BUF_CAP)
-        return retry_pool_full;
-    for (uint8_t i = 0; i < len; i++)
-        req_idx_buf[fill + i] = p[i];
-    tx_ptr = fill + len;
-    return ok;
-}
-
-// 目录请求专用：现场重建原话 payload [len][idx...]（rx_payload 不含 len 前缀）。
-// raw 只做 ACK 匹配；info 由调用方给（整表=表项数、池满/在途=池空余、其余为空）。
-void USB_Comm::enqueue_dir_response(uint8_t cmd, uint8_t status,
-                                    const uint8_t *info, uint8_t info_len)
-{
-    uint8_t raw[REQ_BUF_CAP + 1]; // +1 是下行请求帧的 [len] 前缀，不是池里的段前缀
-    raw[0] = (uint8_t)rx_len;
-    uint16_t n = rx_len > REQ_BUF_CAP ? REQ_BUF_CAP : rx_len;
-    for (uint16_t i = 0; i < n; i++)
-        raw[1 + i] = rx_payload[i];
-    enqueue_response(cmd, status, raw, 1 + n, info, info_len);
-}
-
-// 接收状态机收齐一帧、且校验通过后调用。
-// 此时rx_cmd是命令字，rx_payload前rx_len字节是数据。
+// 处理上位机下发的命令
 void USB_Comm::handle_command()
 {
-    // 回执 info[0] = 目录补发池当前空余；请求登记前取值，代表"此刻"的池状态。
-    uint8_t free_b = req_buf_free();
-    uint8_t st = ok;
     switch (rx_cmd)
     {
     case Request_Tunable:
-        // 上位机要可调参数目录。Payload:[len][index...]，len=0全量，非0=只补发这些下标。
-        // 不在接收任务里直接发（一次性发几百项会阻塞read），只置"还剩几项"的倒计时，
-        // 真正的发送由后续tx_tick每拍一批完成。校验（纯计算）：超长/越界整帧拒绝。
-        // 收到即回：整表 ok_info+表项数，局部 ok；失败类带 1B 池空余。
-        // burst 由 tx_tick 分批推，末批再回一帧无回显的 ok = "传完通知"。
-        if (!req_list_ok(rx_payload, rx_len, tunable_count))
-        {
-            enqueue_dir_response(Request_Tunable, index_error, &free_b, 1);
-            break;
-        }
-        st = req_register(rx_len, rx_payload, tunable_count, tun_need_tx, tun_tx_ptr);
-        if (st != ok)
-        {
-            enqueue_dir_response(Request_Tunable, st, &free_b, 1);
-            break;
-        }
-        if (rx_len == 0)
-            enqueue_dir_response(Request_Tunable, ok_info, &tunable_count, 1);
-        else
-            enqueue_dir_response(Request_Tunable, ok, nullptr, 0);
-        if (tun_need_tx == 0 && tun_tx_ptr == 0)
-            enqueue_response(Request_Tunable, ok, nullptr, 0, nullptr, 0); // 空表：直接报传完 // 空表：无burst可发，立即确认（项数0）
+        handle_column_request(TUN);
         break;
     case Request_Monitor:
-        // 上位机要监控目录：同样置倒计时分批发送，随后打开推送开关。
-        // 推送是按tx_tick节拍走的，下一拍自然就开始发，不用特殊触发。
-        // 收到即回：整表 ok_info+表项数，局部 ok；失败类带 1B 池空余。
-        // burst 由 tx_tick 分批推，末批再回一帧无回显的 ok = "传完通知"。
-        if (!req_list_ok(rx_payload, rx_len, monitor_count))
-        {
-            enqueue_dir_response(Request_Monitor, index_error, &free_b, 1);
-            break;
-        }
-        st = req_register(rx_len, rx_payload, monitor_count, mon_need_tx, mon_tx_ptr);
-        if (st != ok)
-        {
-            enqueue_dir_response(Request_Monitor, st, &free_b, 1);
-            break;
-        }
-        if (rx_len == 0)
-            enqueue_dir_response(Request_Monitor, ok_info, &monitor_count, 1);
-        else
-            enqueue_dir_response(Request_Monitor, ok, nullptr, 0);
-        monitor_active = true;
-        if (mon_need_tx == 0 && mon_tx_ptr == 0)
-            enqueue_response(Request_Monitor, ok, nullptr, 0, nullptr, 0); // 空表：直接报传完 // 空表：立即确认（项数0）
+        handle_column_request(MON);
         break;
     case Request_Command:
-        // 上位机要动作命令目录：按请求的项数置倒计时，tx_tick每拍CMD_DIR_BATCH条
-        // 收到即回：整表 ok_info+表项数，局部 ok；失败类带 1B 池空余。
-        // burst 由 tx_tick 分批推，末批再回一帧无回显的 ok = "传完通知"。
-        if (!req_list_ok(rx_payload, rx_len, cmd_count))
-        {
-            enqueue_dir_response(Request_Command, index_error, &free_b, 1);
-            break;
-        }
-        st = req_register(rx_len, rx_payload, cmd_count, cmd_need_tx, cmd_tx_ptr);
-        if (st != ok)
-        {
-            enqueue_dir_response(Request_Command, st, &free_b, 1);
-            break;
-        }
-        if (rx_len == 0)
-            enqueue_dir_response(Request_Command, ok_info, &cmd_count, 1);
-        else
-            enqueue_dir_response(Request_Command, ok, nullptr, 0);
-        if (cmd_need_tx == 0 && cmd_tx_ptr == 0)
-            enqueue_response(Request_Command, ok, nullptr, 0, nullptr, 0); // 空表：直接报传完 // 空表：立即确认，否则上位机永远等不到
+        handle_column_request(CMD);
+        break;
+    case Request_KeyDir:
+        handle_column_request(KEY);
         break;
     case Subscribe:
     {
@@ -459,52 +426,61 @@ void USB_Comm::handle_command()
         uint8_t tag = rx_payload[1];
         if (index == 0xFF)
         {
-            for (uint8_t i = 0; i < monitor_count; i++)
+            for (uint8_t i = 0; i < tables[MON].count; i++)
             {
                 VALUE_TYPE t = monitor_items[i].data_type;
                 if (t != type_str && t != type_other)
                     monitor_items[i].tag = merge_subscribe_tag(monitor_items[i].tag, tag);
             }
-            enqueue_response(Subscribe, ok, rx_payload, rx_len, nullptr, 0);
+            send_response(Subscribe, ok, rx_payload, rx_len);
         }
-        else if (index < monitor_count)
+        else if (index < tables[MON].count)
         {
             monitor_items[index].tag = merge_subscribe_tag(monitor_items[index].tag, tag);
-            enqueue_response(Subscribe, ok, rx_payload, rx_len, nullptr, 0);
+            send_response(Subscribe, ok, rx_payload, rx_len);
         }
         else
             // 下标超表：原来是静默丢弃，上位机以为订上了却永远收不到值。
             // 明确拒绝+内定err，重发无意义（该做的是刷目录）
-            enqueue_response(Subscribe, index_error, rx_payload, rx_len, nullptr, 0);
+            send_response(Subscribe, index_error, rx_payload, rx_len);
         break;
     }
     case Set_Tunable:
     {
-        // Payload: [index][value×8B]。写参发生在机器人静止时、目标是对齐标量，
-        // 所以rx线程直接写即可，无需转交主线程。安全只靠下面三道校验保证。
+        // Payload: [index][value×8B]。写参发生在机器人静止时，rx线程直接写即可。
         uint8_t index = rx_payload[0];
-        if (index >= tunable_count)
+        if (index >= tables[TUN].count)
         {
-            // 原来静默丢弃、只靠注释承诺"上位机自己超时判失败"（后端并无该逻辑）。
-            // 失败路径无Tunable_Echo兜底，补一帧拒绝响应把失败摆到明面上
-            enqueue_response(Set_Tunable, index_error, rx_payload, rx_len, nullptr, 0);
+            send_response(Set_Tunable, index_error, rx_payload, rx_len);
             break;
         }
-        const MENU_ITEM &item = tunable_items[index];
-        write_value(&rx_payload[1], item);
-        // 不直接回帧（rx不能write），登记回显槽，tx下一拍从内存重读真实值回发
-        echo_index = index;
-        // 置脏标志就算通知完，谁关心谁自己来取（如LCD菜单刷新界面）
+        write_value(&rx_payload[1], tunable_items[index]);
         tunable_dirty = true;
+        // 成功/失败统一走 Response：原话 payload 回显即 ACK 结算依据；
+        // 生效值由上位机按自己设置的值或重拉目录得到，不再另发 Tunable_Echo。
+        send_response(rx_cmd, ok, rx_payload, rx_len);
+        break;
+    }
+    case Key_Event:
+    {
+        // 按键事件：[index][state]，1=按下 / 0=抬起。按边沿处理：level 不变就忽略，
+        // 只有电平跳变才调 on_press/on_release；同电平重复帧是幂等的，无副作用。
+        uint8_t index = rx_payload[0];
+        if (index >= tables[KEY].count)
+        {
+            send_response(Key_Event, index_error, rx_payload, rx_len);
+            break;
+        }
+        bool down = rx_payload[1] != 0;
+        set_key_level(key_items[index], down);
+        send_response(Key_Event, ok, rx_payload, rx_len); // 回显原话 payload，重复帧也照回
         break;
     }
     case Ping:
-        // 上位机心跳（每80ms）：标记本周期见过心跳并立刻认可链路（掉线后再收到Ping
-        // 可即时恢复推送，不必等巡视点）；Pong不在这里发——rx任务不能写串口，
-        // 只置pending标志，由下一拍tx_tick统一发，延迟最多10ms。
-        ping_seen = true;
+        // 上位机心跳（每80ms）：记下时刻并立刻认可链路，掉线后收到 Ping 可即时恢复推送。
+        last_ping_ms = get_time_ms();
         link_ok = true;
-        pong_pending = true;
+        send_frame(Pong, 0);
         break;
 
         // 内建命令未实现的分支；动作命令不靠switch，在下面统一分发
@@ -515,29 +491,25 @@ void USB_Comm::handle_command()
     // handler 返回 Response status（ok/busy/reject…），原样回给上位机。
     const CMD_ITEM *action = find_cmd(rx_cmd);
     if (action != nullptr)
-        enqueue_response(rx_cmd, action->func(rx_payload), rx_payload, rx_len, nullptr, 0);
+        send_response(rx_cmd, action->func(rx_payload), rx_payload, rx_len);
 }
 
 // 分区推送，每次tx_tick调用一次：
-//   位域：无 SUB 不发；有 FAST 每拍发；仅 SUB 则按 index%8 低速轮转。
-// 用index%8取模代替位图轮转，不用任何额外订阅存储。
+//   位域：无 SUB 不发；FAST 每拍全发；仅 SUB 则从游标起每拍发一半，轮转覆盖全表。
 // 本函数只按当前tick的值发，不推进tick——推进由tx_tick末尾统一做。
-void USB_Comm::monitor_tick()
+void USB_Comm::monitor_tick(bool fast)
 {
-    // monitor_active：上位机要过监控目录；link_ok：心跳看门狗认可链路。
     // 掉线（300ms没见Ping）时只停监控值推送，订阅档位和表里数据都保留，Ping恢复即续传。
-    if (!monitor_active || !link_ok)
+    // 不设「上位机要过目录」的门：目录没到时上位机按 index 查不到项就丢剩余，值帧可丢、下拍即补。
+    if (!link_ok || can_use > MAX_TX)
         return;
 
-    // 本拍要发的项打包成若干帧：满 MON_PACK_MAX 项就先发一帧，tx_frame 原地复用接着攒。
+    // 本批的项打包成若干帧：满 MON_PACK_MAX 项就先发一帧，tx_frame 原地复用接着攒。
     // 一帧= [A5][CMD][payloadlen][time 2B]([index][值])×N [XOR]，不带类型与项数——
     // 上位机按目录里登记的index→类型推进偏移，走到payload末尾即止。
     uint8_t pack_num = 0;
     uint16_t pos = 5; // tx_frame[2]=payloadlen(回填) [3][4]=time，项从[5]起
 
-    // 时间字段（小端）：本拍各帧共用 tx_stamp（tx_tick 开头已刷新）。
-    // 不填的话后端收到的时间戳恒定，整段样本会挤在同一个 10ms 桶里，
-    // 导出的宽表 CSV 只剩一行、时间轴全丢（波形与差分都没法做）。
     tx_frame[3] = tx_stamp & 0xFF;
     tx_frame[4] = (tx_stamp >> 8) & 0xFF;
 
@@ -551,213 +523,119 @@ void USB_Comm::monitor_tick()
 
     auto post_item = [&](uint8_t index)
         {
-            const MENU_ITEM &item = monitor_items[index];
-            if (item.data_type == type_str || item.data_type == type_other)
-                return;
             if (pack_num >= MON_PACK_MAX)
                 flush_pack(); // 攒满一帧先发，后面的项进下一帧
-            tx_frame[pos++] = index;
-            uint8_t vlen = append_value(&tx_frame[pos], item);
+            tx_frame[pos] = index;
+            pos++;
+            uint8_t vlen = append_value(&tx_frame[pos], monitor_items[index]);
             pos += vlen;
             pack_num++;
         };
 
-    uint8_t phase = tick & (SLOW_PHASES - 1); // SLOW_PHASES是2的幂，用掩码代替取模
-    for (uint8_t i = 0; i < monitor_count; i++)
+    if (fast)
     {
-        const MENU_ITEM &item = monitor_items[i];
-        if (!item.is_subscribed())
-            continue;
-        if (item.is_fast())
-            post_item(i); // 高速项每轮直发
-        else if ((i & (SLOW_PHASES - 1)) == phase)
-            post_item(i); // 低速项轮到自己所在的相才发
+        // 高速批每拍全发，独占包：不与低速项并包，额度不足时才能只砍低速。
+        // str/other 无定长值，混进来会让 index 后面缺值、整包错位，与低速批一致地过滤掉
+        for (uint8_t i = 0; i < tables[MON].count && can_use <= MAX_TX; i++)
+            if (monitor_items[i].is_subscribed() && monitor_items[i].is_fast()
+                && monitor_items[i].data_type != type_str && monitor_items[i].data_type != type_other)
+                post_item(i);
+    }
+    else
+    {
+        // 低速批：从游标起扫一圈，最多发一半低速项（防一拍内回绕重复）。
+        // 额度只在 send_frame 里按包长事后扣；没发出任何项则游标不动。
+        uint8_t slow_total = 0;
+        for (uint8_t i = 0; i < tables[MON].count; i++)
+            if (monitor_items[i].is_subscribed() && !monitor_items[i].is_fast()
+                && monitor_items[i].data_type != type_str && monitor_items[i].data_type != type_other)
+                slow_total++;
+        uint8_t quota = (slow_total + 1) / 2;
+        uint8_t sent = 0, last = slow_cursor;
+        for (uint8_t k = 0; k < tables[MON].count && sent < quota && can_use <= MAX_TX; k++)
+        {
+            uint8_t i = (slow_cursor + k) % tables[MON].count;
+            if (!monitor_items[i].is_subscribed() || monitor_items[i].is_fast()
+                || monitor_items[i].data_type == type_str || monitor_items[i].data_type == type_other)
+                continue;
+            post_item(i);
+            sent++;
+            last = i;
+        }
+        if (sent > 0)
+            slow_cursor = (last + 1) % tables[MON].count;
     }
     if (pack_num > 0)
         flush_pack(); // 发最后不满一帧的尾巴
 }
 
-// 10ms发送节拍：先回心跳Pong和调参回显，再发目录倒计数的当前批，然后推送监控值，
-// tick走到255时做一次心跳巡视，推进tick，最后把Response队列发完。
-// 这是全程序唯一write串口的地方（接收任务只置标志/入队），所以各帧天然不会互相穿插。
+// 10ms发送节拍
 void USB_Comm::tx_tick()
 {
     tx_stamp = get_time_ms(); // 本拍时间戳，同拍发出的监控帧共用同一个
 
-    // Pong最高优先：3字节小帧，收到Ping后最迟下一拍就回，上位机拿它算往返/在线
-    if (pong_pending)
-    {
-        send_frame(Pong, 0);
-        pong_pending = false;
+    monitor_tick(true);// 高速监控
+    send_column(can_use);
+    monitor_tick(false);// 低速监控
+    if (link_ok && (uint16_t)(tx_stamp - last_ping_ms) > LINK_TIMEOUT_MS)
+    {// 心跳超时判定
+        link_ok = false; // 置假后本条件不再成立，回调天然只触发一次
+        // 掉线强制释放：上位机无法再补发抬起。只有 level 真的从 true 变 false 的键才触发回调。
+        for (uint8_t i = 0; i < tables[KEY].count; i++)
+            set_key_level(key_items[i], false);
+        if (on_link_lost != nullptr)
+            on_link_lost(); // 断线回调
     }
-
-    // 调参回显：从data_ptr重读内存里的真实值（而非回响收到值），
-    // 这样上位机看到的是裁剪/换算后实际生效的结果。先取index再清槽。
-    // 帧格式 [type][index][value]：type 前缀让回显帧自带宽度，上位机解帧
-    if (echo_index != 0xFF)
-    {
-        uint8_t index = echo_index;
-        echo_index = 0xFF;
-        const MENU_ITEM &item = tunable_items[index];
-        tx_frame[2] = item.data_type;
-        tx_frame[3] = index;
-        uint8_t vlen = append_value(&tx_frame[4], item);
-        send_frame(Tunable_Echo, 2 + vlen);
-    }
-
-    // 有待发目录时这一拍先发一批。全量绝对优先（tun → mon → cmd）；没有全量时发增量栈顶那段。
-    // 池里只放下标，三段天然由三个 tx_ptr 切出 [0:A)[A:B)[B:C)；
-    // 段起点 start = 其它两个 ptr 的 max，LIFO 只发 ptr 最大的那段，减到 start 即归 0。
-    if (tun_need_tx > 0)
-    {
-        uint8_t n = tun_need_tx < DIR_BATCH ? tun_need_tx : DIR_BATCH;
-        send_dir_batch(tunable_items, tunable_count, Post_Tunable_Directory,
-                       nullptr, tunable_count - tun_need_tx, n);
-        tun_need_tx -= n;
-        if (tun_need_tx == 0)
-            enqueue_response(Request_Tunable, ok, nullptr, 0, nullptr, 0); // 传完通知
-    }
-    else if (mon_need_tx > 0)
-    {
-        uint8_t n = mon_need_tx < DIR_BATCH ? mon_need_tx : DIR_BATCH;
-        send_dir_batch(monitor_items, monitor_count, Post_Monitor_Directory,
-                       nullptr, monitor_count - mon_need_tx, n);
-        mon_need_tx -= n;
-        if (mon_need_tx == 0)
-            enqueue_response(Request_Monitor, ok, nullptr, 0, nullptr, 0);
-    }
-    else if (cmd_need_tx > 0)
-    {
-        uint8_t n = cmd_need_tx < CMD_DIR_BATCH ? cmd_need_tx : CMD_DIR_BATCH;
-        send_cmd_dir_batch(nullptr, cmd_count - cmd_need_tx, n);
-        cmd_need_tx -= n;
-        if (cmd_need_tx == 0)
-            enqueue_response(Request_Command, ok, nullptr, 0, nullptr, 0);
-    }
-    else if (tun_tx_ptr > 0 && tun_tx_ptr > mon_tx_ptr && tun_tx_ptr > cmd_tx_ptr)
-    {
-        uint8_t start = mon_tx_ptr > cmd_tx_ptr ? mon_tx_ptr : cmd_tx_ptr;
-        uint8_t n = tun_tx_ptr - start;
-        if (n > DIR_BATCH) n = DIR_BATCH;
-        send_dir_batch(tunable_items, tunable_count, Post_Tunable_Directory,
-                       req_idx_buf + (tun_tx_ptr - n), 0, n);
-        tun_tx_ptr -= n;
-        if (tun_tx_ptr == start)
-        {
-            enqueue_response(Request_Tunable, ok, nullptr, 0, nullptr, 0);
-            tun_tx_ptr = 0;
-        }
-    }
-    else if (mon_tx_ptr > cmd_tx_ptr)
-    {
-        uint8_t start = tun_tx_ptr > cmd_tx_ptr ? tun_tx_ptr : cmd_tx_ptr;
-        uint8_t n = mon_tx_ptr - start;
-        if (n > DIR_BATCH) n = DIR_BATCH;
-        send_dir_batch(monitor_items, monitor_count, Post_Monitor_Directory,
-                       req_idx_buf + (mon_tx_ptr - n), 0, n);
-        mon_tx_ptr -= n;
-        if (mon_tx_ptr == start)
-        {
-            enqueue_response(Request_Monitor, ok, nullptr, 0, nullptr, 0);
-            mon_tx_ptr = 0;
-        }
-    }
-    else if (cmd_tx_ptr > 0)
-    {
-        uint8_t start = tun_tx_ptr > mon_tx_ptr ? tun_tx_ptr : mon_tx_ptr;
-        uint8_t n = cmd_tx_ptr - start;
-        if (n > CMD_DIR_BATCH) n = CMD_DIR_BATCH;
-        send_cmd_dir_batch(req_idx_buf + (cmd_tx_ptr - n), 0, n);
-        cmd_tx_ptr -= n;
-        if (cmd_tx_ptr == start)
-        {
-            enqueue_response(Request_Command, ok, nullptr, 0, nullptr, 0);
-            cmd_tx_ptr = 0;
-        }
-    }
-
-    monitor_tick();
-
-    // 心跳巡视：每30拍（30×10ms=300ms，上位机80ms一个Ping，周期内必见3~4个，
-    // 丢一两个不误判）本周期见过Ping就保持/恢复认可，没见过则断链停推并通知收车。
-    if (tick % LINK_PATROL_TICKS == LINK_PATROL_TICKS - 1)
-    {
-        // 掉线只在"上周期认可、本周期没见Ping"的边沿通知一次：
-        // 直接调注入的回调（本线程=主循环10ms，回调内只做快速收车，不阻塞）
-        if (link_ok && !ping_seen && on_link_lost != nullptr)
-            on_link_lost();
-        link_ok = ping_seen;
-        ping_seen = false; // 清零，开始统计下一个周期
-    }
-    tick++; // uint8自然溢出回0，掩码轮转无缝衔接，无需回绕判断
-
-    // Response队列最后发：拍内任何时刻入队的当拍必然发出，不存在"刚入队就等下一拍"。
-    // 放末尾不影响Pong——它在拍首已优先发出（看门狗不能等）。
-    send_responses();
+    can_use = MAX_TX; // 拍末重置
 }
 
-// 入队一帧通用响应（rx线程调用，只碰队列不写串口）。
-// 满则丢最新：丢的只是一个ACK，上位机超时重发即自愈，不值得为它阻塞或覆盖旧账。
-void USB_Comm::enqueue_response(uint8_t cmd, uint8_t status, const uint8_t *raw,
-                                uint16_t raw_len, const uint8_t *info, uint8_t info_len)
+// 直接发一帧通用响应
+void USB_Comm::send_response(uint8_t cmd, uint8_t status,
+                             const uint8_t *raw, uint16_t raw_len,
+                             const uint8_t *info, uint8_t info_len)
 {
-    if (((resp_tail + 1) & (RESP_QUEUE_DEPTH - 1)) == resp_head)
-        return; // 满（depth是2的幂，用掩码代替取模）
-    RespSlot &s = resp_q[resp_tail];
-    s.cmd = cmd;
-    s.status = status;
-    uint16_t n = raw_len > RESP_ECHO_MAX ? RESP_ECHO_MAX : raw_len;
-    s.raw_len = n;
-    for (uint16_t i = 0; i < n; i++)
-        s.raw[i] = raw[i];
-    if (status == ok)
+    uint8_t m = 0; // 附加段实际字节数
+    if (status == ok_info)
     {
-        s.info_len = 0; // 0x00 无附加段
+        // 通用 OK+info 容器：自带 1B 长度前缀，data 变长、不限于目录
+        uint8_t d = min_u8(info_len, RESP_INFO_MAX - 1);
+        tx_frame[5] = d;
+        for (uint8_t i = 0; i < d; i++)
+            tx_frame[6 + i] = info[i];
+        m = 1 + d;
     }
-    else if ((status & 0x7F) == 0 || (status & 0x40))
+    else if (status != ok)
     {
-        // 0x80 是 OK 族特殊点（OK+info），附加段格式与内定err类共用 [len][data...]
-        uint8_t m = info_len > RESP_INFO_MAX - 1 ? RESP_INFO_MAX - 1 : info_len;
-        s.info_len = 1 + m;
-        s.info[0] = m;
-        for (uint8_t i = 0; i < m; i++)
-            s.info[1 + i] = info[i];
+        if (get_bit(status, 6))
+        {
+            // 内定err：长度以 status 低5位为准（= 长度-1，最多 32B）；bit5=0 表示无 info，
+            // 调用方传的 info/info_len 一律忽略。
+            uint8_t d = get_bit(status, 5) ? get_low(status, 5) + 1 : 0;
+            for (uint8_t i = 0; i < d; i++)
+                tx_frame[5 + i] = info[i];
+            m = d;
+        }
+        else
+        {
+            // 串类：低 6 位就是串长，裸串（0x01~0x3F / 0x81~0xBF 各值都有实义）
+            uint8_t d = min_u8(info_len, 0b00111111);
+            status = (status & 0b11000000) | d;
+            for (uint8_t i = 0; i < d; i++)
+                tx_frame[5 + i] = info[i];
+            m = d;
+        }
     }
-    else
-    {
-        // 串类：低 6 位就是串长，裸串不带长度前缀（0x01~0x3F / 0x81~0xBF 各值都有实义）
-        uint8_t m = info_len > 0x3F ? 0x3F : info_len;
-        s.status = (uint8_t)((status & 0xC0) | m);
-        s.info_len = m;
-        for (uint8_t i = 0; i < m; i++)
-            s.info[i] = info[i];
-    }
-    resp_tail = (resp_tail + 1) & (RESP_QUEUE_DEPTH - 1);
+    uint16_t len = min_u16(raw_len, RESP_ECHO_MAX);
+    uint16_t content = 2 + m + len; // 原话cmd + status + 附加段 + 原话payload
+    tx_frame[2] = content;             // L：本字节之后到校验前的总字节数
+    tx_frame[3] = cmd;
+    tx_frame[4] = status;
+    if (len > 0)
+        memcpy(&tx_frame[5 + m], raw, len);
+    send_frame(Response, 1 + content); // payload = L字节本身 + content
 }
 
-// 把队列里的Response帧全部发出（tx_tick末尾调）。
-// 帧格式: A5 | 05 | L | 原话cmd | status | 附加段 | 原话payload | XOR
-//   status 固定在 p[2]；附加段按 status 分类（[len][data] 或裸串）；原话payload 在帧尾。
-void USB_Comm::send_responses()
-{
-    while (resp_head != resp_tail)
-    {
-        const RespSlot &s = resp_q[resp_head];
-        uint16_t content = 2 + s.info_len + s.raw_len; // 原话cmd+status+info段+原话payload
-        tx_frame[2] = content; // L：本字节之后到校验前的总字节数
-        tx_frame[3] = s.cmd;
-        tx_frame[4] = s.status;
-        if (s.info_len > 0)
-            memcpy(&tx_frame[5], s.info, s.info_len);
-        if (s.raw_len > 0)
-            memcpy(&tx_frame[5 + s.info_len], s.raw, s.raw_len);
-        send_frame(Response, 1 + content); // payload=L字节本身+content
-        resp_head = (resp_head + 1) & (RESP_QUEUE_DEPTH - 1);
-    }
-}
-
-// 接收入口：独立任务，阻塞在/dev/serial1的read()上等字节，读到一个喂一次状态机。
-// 没数据时任务挂起（V5 newlib不支持非阻塞读），不占CPU；数据到达自动唤醒。
+// 接收入口：独立任务 收齐完整帧立即处理并直接回响应
 void USB_Comm::rx_task()
 {
     uint8_t ch;
@@ -765,17 +643,17 @@ void USB_Comm::rx_task()
     {
         if (usb_fd < 0)
         {
-            vex::wait(10, vex::msec); // 通道没打开，空等（正常不会发生，init在任务启动前完成）
+            vex::wait(10, vex::msec); // 通道没打开，空等
             continue;
         }
         if (read(usb_fd, &ch, 1) != 1)
-            continue; // 理论上阻塞读要么挂起要么返回1，这分支只作容错
-
+        {
+            vex::wait(5, vex::msec); // 读失败：避免错误状态下忙等
+            continue;
+        }
         switch (rx_state)
         {
         case wait_head:
-            // 平时一直在这里丢字节，直到碰到帧头才进入下一状态。
-            // 中途的乱码、校验失败帧的残尾都是这样被自然跳过的。
             if (ch == FRAME_HEAD)
                 rx_state = wait_cmd;
             break;
@@ -786,12 +664,8 @@ void USB_Comm::rx_task()
             uint16_t expect = cmd_payload_len(ch);
             if (expect == 0xFFFF)
             {
-                // 未知命令：我们连校验位在哪都不知道，没法继续收，
-                // 只能回到等帧头状态。极端情况下Payload里恰好有0xA5也没关系，
-                // 下一帧真正的帧头出现时状态机会再次同步上。
-                // 回一帧"拒绝·命令字未注册"：这类错误重发同一帧也不会变，
-                // 归拒绝类比需补发类语义正确，上位机收到就停止请求该命令。
-                enqueue_response(ch, cmd_unknown, nullptr, 0, nullptr, 0);
+                // 未知命令返回error
+                send_response(ch, cmd_unknown);
                 rx_state = wait_head;
                 break;
             }
@@ -808,18 +682,17 @@ void USB_Comm::rx_task()
         }
 
         case wait_len:
-            // 长度前缀字节：接下来再收这么多个Payload字节（目录请求的index列表）。
-            // 取0=全量请求（[A5][cmd][0x00][XOR]），无Payload直接去等校验字节。
-            rx_expect = ch;
+            // [len] 本身就是 Payload 的第 1 字节（目录请求 payload = [len][index...]），
+            // 存进 rx_payload 才能把整段原话原样回显，不必现场重建。
+            rx_payload[0] = ch;
+            rx_expect = (uint16_t)(1 + ch); // 含长度前缀的 Payload 总长
             rx_xor ^= ch;
-            rx_len = 0;
-            rx_state = (rx_expect > 0) ? wait_data : wait_xor;
+            rx_len = 1;
+            rx_state = (rx_expect > rx_len) ? wait_data : wait_xor; // len=0 全量：下一字节就是校验
             break;
 
         case wait_data:
             // 收数据的同时一边存一边累计校验。
-            // rx_len仍照常自增、不因为超长就停，是为了让校验累计的字节数和
-            // 发送方实际发的一致（正常命令长度都很小，这里的保护只是防数组越界）。
             if (rx_len < MAX_PAYLOAD)
                 rx_payload[rx_len] = ch;
             rx_len++;
@@ -834,10 +707,8 @@ void USB_Comm::rx_task()
             if ((rx_xor ^ ch) == 0 && rx_len <= MAX_PAYLOAD)
                 handle_command();
             else
-                // 校验失败：原来是静默丢弃，上位机只能靠自己超时。现在回一帧
-                // "需补发·校验失败"并回显收到的（可疑）字节——回显cmd此时本身
-                // 可能已损坏，仅作线索；链路噪声大时这帧能让上位机看见"在丢帧"
-                enqueue_response(rx_cmd, xor_error, rx_payload, rx_len, nullptr, 0);
+                // 校验失败
+                send_response(rx_cmd, xor_error, rx_payload, rx_len);
             break;
         }
     }

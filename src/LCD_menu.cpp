@@ -237,13 +237,15 @@ MENU menu(menu_item,
           monitor_menu_item,
           sizeof(monitor_menu_item) / sizeof(monitor_menu_item[0]));
 
-// USB上位机通信：调参/监控/动作命令三张表构造时整张传入
+// USB上位机通信：调参/监控/动作命令/按键四张表构造时整张传入
 USB_Comm comm(menu_item,
               sizeof(menu_item) / sizeof(menu_item[0]),
               monitor_menu_item,
               sizeof(monitor_menu_item) / sizeof(monitor_menu_item[0]),
               robot_cmds,
-              robot_cmd_count);
+              robot_cmd_count,
+              key_table,
+              key_table_count);
 
 // 颜色名称、显示颜色与检测结果逐项对应
 static const AI_VISION_MENU_OBJECT ai_vision_objects[] = {

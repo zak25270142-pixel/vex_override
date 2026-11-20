@@ -27,6 +27,12 @@
   "buffer_bytes": 4194304,
   "max_packet_bytes": 65535,
 
+  "serial_port": "",
+  "serial_match_vids": ["0x2888"],
+  "serial_match_desc": ["vex", "user"],
+  "serial_round_gap_s": 0.0,
+  "serial_open_settle_s": 0.0,
+
   "heartbeat_gap_s": 0.08,
   "find_timeout_s": 0.12,
   "find_retry_gap_s": 1.0,

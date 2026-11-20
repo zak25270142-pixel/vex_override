@@ -1,13 +1,6 @@
 """
 统一传输桥：串口 / WiFi(UDP) / WS 三条链路并发探测，先完成握手者胜。
 
-为什么合并（2026-11-07）：
-    串口 / UDP / WS 三条链路里，真正与介质有关的只有
-    “字节从哪进出设备”这一层；FrameParser 喂帧、Pong 时间戳、心跳 80ms、
-    on_raw 原样广播、写锁全是共享的。选路本身不收发，只做并发探测 +
-    先握手者胜 + 选中者失联回三探测。以前拆成“基类 + 继承 + 组合”，只是把
-    同一套状态分散在三处；合并后分支集中在 _connect_* / _send_* / _lost_* 几个方法。
-
 运行方式（没有 mode 开关）：
     每条链路各自探测，谁先完成 Ping/Pong 握手谁被选中（串口探测快，两端都在线
     时偏向串口，刻意接受）。掉线后先定向重试“上次的对端”（串口记下的口 /
@@ -16,10 +9,10 @@
     set 旧标志 + 立刻关闭旧轮句柄，监督者不 join，旧线程醒来只能关到自己那轮。
 
 三条链路（MODE_SERIAL / MODE_UDP / MODE_WS 只是链路标识）：
-    串口    V5 User 口。V5 两个 USB 口（下载口 / User 口）VID/PID 相同，操作系统
-            无法区分；只有 User 口跑用户程序、收到 Ping 会回 Pong(A5 FF FF)。
-            所以逐候选口发 Ping，谁回 Pong 谁就是 User 口。只碰带 VEX 标识的口
-            （VID 0x2888 或描述符含 vex/user）——打开串口即独占，乱开会打断烧录。
+    串口    候选口按 config.json 的 serial_port > serial_match_vids > serial_match_desc
+            逐级决定，三者全空则本机全部串口都试；默认只认 VEX VID 0x2888。V5 两个
+            USB 口 VID/PID 相同，靠 Ping/Pong 区分：只有跑用户程序的 User 口回
+            Pong(A5 FF FF)。打开串口即独占，不认识的设备别乱开，会打断烧录 / 别的程序。
     UDP     WiFi 下位机。bind 后靠上行帧发现候选 peer；只收到上行只证明单向可达，
             必须“我们发过 Ping 后收到 Pong”才锁定并允许下行（反向可能被 NAT/
             防火墙挡住）。失联只清 peer，socket 与 rx 线程保持，对外仍报 connected。
@@ -84,9 +77,6 @@ class Status(Enum):
 
 import serial
 import serial.tools.list_ports
-
-# VEX Robotics 的 USB VID；描述符匹配不到时用它优先（真正判定仍靠 Ping 应答）
-VEX_VID = 0x2888
 
 DEFAULT_UDP_PORT = 8888
 '''默认 UDP 监听端口，与 Hi3861 侧 SERVER_PORT 一致'''
@@ -380,22 +370,27 @@ class TransportBridge:
         )
 
     def _serial_candidates(self) -> list[PortInfo]:
-        """待探测的串口候选：只含 VEX 标识的口（VID / 描述符认得出）。
+        """待探测的串口候选：port > vid > desc 逐级生效，三者全空则是全部口。
 
-        指定了 self.port_name 时只返回它（跳过自动探测）；没有 VEX 口时返回空——
-        非 VEX 串口一律不打开（打开即独占）。
+        指定 serial_port 时只返回它（本机没有也造一个去试）；vid 有配置就不退到
+        desc。认不出的口不打开，但三者全空是「明确要求全试」，会挨个独占。
         """
+        ports = self._scan_serial_ports()
         if self.port_name:
-            for p in self._scan_serial_ports():
+            for p in ports:
                 if p.device == self.port_name:
                     return [p]
             return [PortInfo(self.port_name, "", None, None, "")]
-        out = []
-        for p in self._scan_serial_ports():
-            desc = (p.description or "").lower()
-            if p.vid == VEX_VID or "vex" in desc or "user" in desc:
-                out.append(p)
-        return out
+        vids = [int(v, 16) for v in CONFIG.serial_match_vids]
+        if vids:
+            return [p for p in ports if p.vid in vids]
+        if CONFIG.serial_match_desc:
+            return [
+                p
+                for p in ports
+                if any(s in (p.description or "").lower() for s in CONFIG.serial_match_desc)
+            ]
+        return ports
 
     @staticmethod
     def _match_serial(info: PortInfo, ports: list[PortInfo]) -> PortInfo | None:
@@ -1155,7 +1150,7 @@ class TransportBridge:
             addr = self._ws.remote_address if self._ws is not None else None
             return f"WS 设备 {addr[0]}:{addr[1]}" if addr else "WS 设备"
         dev = self._ser.port if self._ser is not None else (self.port_name or "自动探测")
-        return f"VEX 串口 {dev}"
+        return f"串口 {dev}"
 
     def _alive(self, rnd: _ProbeRound) -> bool:
         """本轮探测是否还该继续：未停止、本轮未作废、还没选出赢家。"""
@@ -1221,13 +1216,14 @@ class TransportBridge:
             self._close_serial(rnd)
 
     def _poll_serial(self, rnd: _ProbeRound, skip_dev: str | None) -> None:
-        """轮流探测候选口：每轮只打开一个，窗口 120ms。"""
+        """轮流探测候选口：每轮只打开一个；一轮都没命中就等 serial_round_gap_s。"""
         idx = 0
+        probed = 0
         first = True
         while self._alive(rnd):
             cands = self._serial_candidates()
             if not cands:
-                self._status(MODE_SERIAL, Status.error, "未发现 VEX 串口设备（VID 0x2888）")
+                self._status(MODE_SERIAL, Status.error, "未发现匹配的串口设备（识别依据见 config.json）")
                 if rnd.cancel.wait(CONFIG.find_retry_gap_s):
                     return
                 continue
@@ -1243,15 +1239,26 @@ class TransportBridge:
                 return
             if rnd.cancel.wait(CONFIG.port_try_gap_s):
                 return
+            probed += 1
+            if probed >= len(cands):
+                probed = 0
+                if rnd.cancel.wait(CONFIG.serial_round_gap_s):
+                    return
 
     def _try_serial(self, rnd: _ProbeRound, port: PortInfo) -> bool:
-        """打开一个候选口并探 120ms；成功就认领。返回 True=本轮该结束。"""
+        """打开一个候选口，静置后探 Pong；成功就认领。返回 True=本轮该结束。"""
         if not self._alive(rnd):
             return True
         self._status(MODE_SERIAL, Status.connecting, f"探测 {port.device}…")
         ser = self._open_serial(port.device, self.baud)
         if ser is None:
             return False
+        if rnd.cancel.wait(CONFIG.serial_open_settle_s):
+            try:
+                ser.close()
+            except Exception:
+                pass
+            return True  # 本轮作废：别占着刚打开的口
         if not self._probe(ser, rnd.cancel, CONFIG.find_timeout_s):
             try:
                 ser.close()

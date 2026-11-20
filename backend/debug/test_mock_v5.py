@@ -84,16 +84,17 @@ def main() -> None:
     check("Subscribe → OK 回执", sub_ok)
     check("监控值帧在流", sum(1 for c, _ in frames if c == CmdPost.MonitorValue) > 8)
 
-    # ④ Set_Tunable → TunableEcho（真实生效值）
-    n_echo = sum(1 for c, _ in frames if c == CmdPost.TunableEcho)
+    # ④ Set_Tunable → OK Response（原话 payload 精确回显）
+    n_resp = sum(1 for c, _ in frames if c == CmdPost.Response)
+    want = set_tunable(0, ValueType.Float, 2.5)[2:-1]
     core.receive(set_tunable(0, ValueType.Float, 2.5))
     tick(1)
-    echo = [p for c, p in frames if c == CmdPost.TunableEcho][n_echo:]
-    check("调参回显一帧", len(echo) == 1, f"got {len(echo)}")
-    if echo:
-        p = echo[0]
-        check("回显 type/index", p[0] == ValueType.Float and p[1] == 0)
-        check("回显值 2.5", struct.unpack_from("<f", p, 2)[0] == 2.5)
+    resp = [p for c, p in frames if c == CmdPost.Response][n_resp:]
+    check("调参写入一帧 OK 回执", len(resp) == 1, f"got {len(resp)}")
+    if resp:
+        d = decode_response(resp[0])
+        check("回执 echo_cmd/status", d is not None and d[0] == CmdGet.SetTunable and d[2] == 0x00)
+        check("回执原话 payload 精确回显", d is not None and d[1] == want)
 
     # ⑤ 动作命令：停车 OK；原地转向永远 BUSY 拒绝
     core.receive(command_send(0x84, [], []))

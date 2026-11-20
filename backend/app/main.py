@@ -15,7 +15,7 @@ FastAPI 入口：
 启动（先建虚拟环境并用它跑，见 README）：
   cd backend
   .\.venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
-串口可用环境变量指定：set V5_PORT=COM5（不设则自动 Ping 探测）
+串口在 app/config.json 的 serial_port 里指定（空串 = 自动 Ping 探测）
 """
 
 import logging 
@@ -28,6 +28,7 @@ from fastapi.middleware.cors import CORSMiddleware # CORS 中间件（允许跨�
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field 
 
+from .config import CONFIG
 from .hub import Hub
 from .transport_bridge import TransportBridge
 
@@ -37,8 +38,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("vex.main")
 
-# 环境变量都只在启动时读一次，运行中改无效
-V5_PORT = os.environ.get("V5_PORT")  # 例如 COM3 / /dev/ttyACM0；不设则 Ping 探测
+# 环境变量都只在启动时读一次，运行中改无效；串口名与识别依据在 config.json
 V5_BAUD = int(os.environ.get("V5_BAUD", "115200"))  # CDC 虚拟口，波特率仅占位（USB 全速跑）
 AUTO_CONNECT = os.environ.get("V5_AUTO_CONNECT", "1") not in ("0", "false", "False")
 # 传输链路固定为“三探测”：串口 + WiFi(UDP) + WS 同时探测，谁先完成 Ping/Pong
@@ -67,7 +67,7 @@ def _bridge_factory(**kw):
     )
 
 
-hub = Hub(port=V5_PORT, baud=V5_BAUD, bridge_factory=_bridge_factory)
+hub = Hub(port=CONFIG.serial_port or None, baud=V5_BAUD, bridge_factory=_bridge_factory)
 
 
 @asynccontextmanager
@@ -89,7 +89,7 @@ async def lifespan(app: FastAPI):
     logger.info(
         "启动 Hub, transport=%s port=%s auto_connect=%s",
         transport_label,
-        V5_PORT or "自动探测",
+        CONFIG.serial_port or "自动探测",
         AUTO_CONNECT,
     )
     hub.start(auto_connect=AUTO_CONNECT)
@@ -406,8 +406,8 @@ def api_key(body: KeyBody):
 
     body: KeyBody（index_or_name + state=1按下/0抬起）
     返回: {}；按键不存在 → 404；state 非 0/1 → 400；abort 中 → 409
-    说明: state 是"期望电平"（1=按下/0=抬起），电平语义幂等；与 cmd 同等待遇登记回执，
-          固件不回 Response 时按 0.1s 超时原帧重发（重发不会产生新边沿）。
+    说明: state 是目标电平（1=按下/0=抬起），只有跳变算一次事件，同电平重发按幂等忽略；
+          与 cmd 同等待遇登记回执，固件不回 Response 时按 0.1s 超时原帧重发。
     """
     try:
         hub.key_event(body.index_or_name, body.state)

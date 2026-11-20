@@ -294,7 +294,7 @@ export class WebSerialTransport implements SerialTransport {
       }
     }
     await writeProbe()
-    // 主控 10ms 一拍即回 Pong，每 30ms 补发一次兜底某些 CDC 实现的首批丢失
+    // 主控收到 Ping 即回 Pong，每 30ms 补发一次兜底 CDC 首批丢包（探测鲁棒性，与固件节拍无关）
     const rePing = window.setInterval(() => void writeProbe(), 30)
     type ReadResult = Awaited<ReturnType<typeof reader.read>>
     let readP: Promise<ReadResult> = reader.read()

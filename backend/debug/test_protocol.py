@@ -22,13 +22,10 @@ from app.protocol import (
     request_command,
     request_monitor,
     request_tunable,
-    RespErrReject,
-    RespErrRetry,
-    RESP_CLASS_MASK,
-    RESP_MODE_MASK,
-    RESP_OK,
-    RESP_PAYLOAD_MASK,
-    _RESP_ERR_NAMES_ZH,
+    RespStatus,
+    get_bit,
+    get_low,
+    respond_info_len,
     subscribe,
 )
 
@@ -129,27 +126,24 @@ def test_parser_monitor_value_framing():
     assert frames == [want], frames
 
 
-def _echo_frame(type_: int, index: int, value: float) -> bytes:
-    """调参回显帧: [type 1B][index 1B][值 4B float]——type 前缀自带宽度"""
-    return _frame(CmdPost.TunableEcho, bytes([type_, index]) + struct.pack("<f", value))
-
-
-def test_parser_echo_type_prefix():
-    """回显帧 [type][index][value]：收 1 字节即定长，解帧不查目录。"""
+def test_parser_response_len_prefix():
+    """Response 帧 [L][原话cmd][status][echo]：收 1 字节 L 即定长。"""
     frames: list[tuple[int, bytes]] = []
     p = FrameParser()
-    f = _echo_frame(ValueType.Float, 7, 1.5)
+    body = bytes([3, 0, 0x00, 9])  # L=3 / echo_cmd=0 / ok / echo=9
+    f = _frame(CmdPost.Response, body)
     p.feed(f + ping(), _rec(frames))
-    assert frames == [(CmdPost.TunableEcho, f[2:-1]), (CmdPost.Pong, b"")], frames
+    assert frames == [(CmdPost.Response, body), (CmdPost.Pong, b"")], frames
 
 
-def test_parser_echo_bad_type_resyncs():
-    """type 字节不是合法值类型（无宽度）：当错误帧重找 A5，不吞后续字节。"""
+def test_parser_key_directory():
+    """按键目录帧 [index][name_len][name]（Cmd=3）：收够 2B 即定长。"""
     frames: list[tuple[int, bytes]] = []
     p = FrameParser()
-    bad = _frame(CmdPost.TunableEcho, bytes([10, 7]) + b"\x00\x00\x00\x00")  # type=10 无宽度
-    p.feed(bad + ping(), _rec(frames))
-    assert frames == [(CmdPost.Pong, b"")], frames
+    body = bytes([2, 3]) + b"ABC"
+    f = _frame(CmdPost.KeyDirectory, body)
+    p.feed(f + ping(), _rec(frames))
+    assert frames == [(CmdPost.KeyDirectory, body), (CmdPost.Pong, b"")], frames
 
 
 def _monitor_table_frame(index: int, name: str, unit: str, value: float) -> bytes:
@@ -164,7 +158,7 @@ def _monitor_table_frame(index: int, name: str, unit: str, value: float) -> byte
 
 
 def test_parser_directory_framing():
-    """目录帧变长：_table_frame_len 边收边试算，半帧跨 chunk 拼齐后边界不偏。"""
+    """目录帧变长：FrameParser._table_frame_len 边收边试算，半帧跨 chunk 拼齐后边界不偏。"""
     frames: list[tuple[int, bytes]] = []
     p = FrameParser()
     f = _monitor_table_frame(2, "左0转速", "rpm", 0.0)
@@ -287,16 +281,16 @@ def test_parser_response_short_len_resyncs():
 
 
 def test_decode_response_l_driven():
-    """L 驱动：[L][原话cmd][status][info_len][info][原话payload]；status 固定在 p[2]。"""
+    """L 驱动：[L][原话cmd][status][附加段][原话payload]；status 固定在 p[2]。"""
     echo = bytes([1, 2, 3])
     f = build_response(0x82, echo, 0x00)
     assert decode_response(f[2:-1]) == (0x82, echo, 0x00, b"")
-    # 内定err模式（0xC2 = 拒绝·忙）：不带原因串，status 就在末字节
+    # 内定err·无info（0xC2 = 拒绝·忙）：纯裸 status，零附加段
     f2 = build_response(0x82, echo, 0xC2)
     assert decode_response(f2[2:-1]) == (0x82, echo, 0xC2, b"")
-    # 0x80 = OK + info（无 info 内容），info 段仍带 1B 长度=0
-    f3 = build_response(0x82, echo, 0x80)
-    assert decode_response(f3[2:-1]) == (0x82, echo, 0x80, b"")
+    # 0x80 = OK + [len][data] 变长容器（唯一自描述分支）
+    f3 = build_response(0x82, echo, 0x80, b"\x05")
+    assert decode_response(f3[2:-1]) == (0x82, echo, 0x80, b"\x05")
 
 
 def test_decode_response_rejects_bad_l():
@@ -309,7 +303,7 @@ def test_decode_response_rejects_bad_l():
 
 
 def test_response_ok_info():
-    """OK+info（0x80）：info 段自带 1B 长度，原话payload 在帧尾；不看命令字。"""
+    """OK+info（0x80）：[len][data] 变长容器，原话payload 在帧尾；不看命令字。"""
     echo = bytes([0x00])  # 全量目录请求的原话payload = [len=0]
     f = build_response(CmdGet.RequestMonitor, echo, 0x80, b"\x05")
     assert decode_response(f[2:-1]) == (CmdGet.RequestMonitor, echo, 0x80, b"\x05")
@@ -322,9 +316,13 @@ def test_response_ok_info():
     # 边界：0x00 无 info 段，回显末字节恰为 0x00 也不得误判
     f = build_response(0x82, b"\x00", 0x00)
     assert decode_response(f[2:-1]) == (0x82, b"\x00", 0x00, b"")
-    # info 不定长：两个字节原样交出，原话payload 仍完整
+    # 0x80 是 [len][data] 变长容器：多字节 info 原样交出，原话payload 仍完整
     f = build_response(CmdGet.RequestMonitor, echo, 0x80, bytes([5, 0]))
     assert decode_response(f[2:-1]) == (CmdGet.RequestMonitor, echo, 0x80, bytes([5, 0]))
+    # 3B info 时 echo 不得错位（旧版把 0x80 当固定 1B 会把 data 当成 echo）
+    echo3 = bytes([9, 8, 7])
+    f = build_response(0x82, echo3, 0x80, b"\x41\x42\x43")
+    assert decode_response(f[2:-1]) == (0x82, echo3, 0x80, b"\x41\x42\x43")
     # 无回显的传完通知：L=2，原话payload 长度 0 = 匹配该 cmd 全部
     f = build_response(CmdGet.RequestMonitor, b"", 0x00)
     assert decode_response(f[2:-1]) == (CmdGet.RequestMonitor, b"", 0x00, b"")
@@ -345,9 +343,15 @@ def test_response_str_mode():
         p = f[2:-1]
         assert p[2] == base | len(msg), f"{klass}: status 低6位应为串长，实际 0x{p[2]:02x}"
         assert decode_response(p) == (0x82, echo, p[2], msg), klass
-    # 内定err类仍走 [len][data]，与串类不混
-    f = build_response(0x82, echo, 0x42, b"\x05")
-    assert decode_response(f[2:-1]) == (0x82, echo, 0x42, b"\x05")
+    # 内定err·有info（0x60）：附加段定长 1B，帧里不带 [len]
+    f = build_response(0x82, echo, 0x60, b"\x05")
+    assert decode_response(f[2:-1]) == (0x82, echo, 0x60, b"\x05")
+    # 低5位是长度-1：0x61 = 2B、0x7F = 32B
+    f = build_response(0x82, echo, 0x61, b"\x05\x06")
+    assert decode_response(f[2:-1]) == (0x82, echo, 0x61, b"\x05\x06")
+    # 内定err·无info（0xC1）：纯裸 status，零附加段
+    f = build_response(0x82, echo, 0xC1)
+    assert decode_response(f[2:-1]) == (0x82, echo, 0xC1, b"")
 
 
 def test_request_dir_indices():
@@ -357,7 +361,7 @@ def test_request_dir_indices():
     f2 = request_monitor([3, 7])
     assert list(f2) == [0xA5, 0x01, 0x02, 0x03, 0x07, 0x01 ^ 0x02 ^ 0x03 ^ 0x07]
     f3 = request_command([0x80])
-    assert list(f3) == [0xA5, 0x04, 0x01, 0x80, 0x04 ^ 0x01 ^ 0x80]
+    assert list(f3) == [0xA5, 0x02, 0x01, 0x80, 0x02 ^ 0x01 ^ 0x80], "RequestCommand=2"
     try:
         request_tunable(list(range(CONFIG.req_list_max + 1)))
         raise AssertionError("补发列表超上限应抛错（让调用方改全量）")
@@ -366,28 +370,26 @@ def test_request_dir_indices():
 
 
 def test_response_err_names():
-    """status 位域与内定err中文名表（与固件 communication.h / protocol.ts 同口径）。
+    """status 位域与 RespStatus 枚举（与固件 communication.h / protocol.ts 同名同值）。
 
-    resp_* 判定函数已删除——结算处就地做位测试，这里只锁住数据表本身。
+    中文名映射已内联进 hub 结算处的 match case，这里只锁住协议契约本身。
     """
-    # 拒绝类顺位：Generic=0 / IndexRange=1 / Busy=2 / UnknownCmd=3
-    assert RESP_OK == 0x00
-    assert RESP_CLASS_MASK == 0x80 and RESP_MODE_MASK == 0x40 and RESP_PAYLOAD_MASK == 0x3F
-    assert int(RespErrReject.Generic) == 0
-    assert int(RespErrReject.IndexRange) == 1
-    assert int(RespErrReject.Busy) == 2
-    assert int(RespErrReject.UnknownCmd) == 3
-    assert _RESP_ERR_NAMES_ZH[0x40] == "通用重试"
-    assert _RESP_ERR_NAMES_ZH[0x41] == "校验失败"
-    assert _RESP_ERR_NAMES_ZH[0xC0] == "通用拒绝"
-    assert _RESP_ERR_NAMES_ZH[0xC1] == "下标超表"
-    assert _RESP_ERR_NAMES_ZH[0xC2] == "忙", "0xC2 是拒绝类 err 2 = Busy"
-    assert _RESP_ERR_NAMES_ZH[0xC3] == "命令字未注册", "0xC3 是拒绝类 err 3 = UnknownCmd"
-    assert int(RespErrRetry.PoolFull) == 2
-    assert int(RespErrReject.InFlight) == 4
-    assert _RESP_ERR_NAMES_ZH[0x42] == "目录补发池满"
-    assert _RESP_ERR_NAMES_ZH[0xC4] == "同表目录在途"
-    assert len(_RESP_ERR_NAMES_ZH) == 8, "含 PoolFull(0x42) / InFlight(0xC4)，表内不留空洞"
+    assert int(RespStatus.ok) == 0x00
+    assert get_bit(0b10100000, 7) == 1 and get_bit(0b10100000, 6) == 0
+    assert get_low(0b00111111, 5) == 0b00011111
+    # 0x80 的 [len] 由 decode_response 单独读；其余纯位运算
+    assert respond_info_len(0x00) == 0 and respond_info_len(0x80) == 0
+    assert respond_info_len(0x60) == 1 and respond_info_len(0xE0) == 1
+    assert respond_info_len(0x61) == 2 and respond_info_len(0x7F) == 32
+    assert respond_info_len(0x41) == 0 and respond_info_len(0xC1) == 0
+    assert respond_info_len(0x03) == 3 and respond_info_len(0x83) == 3  # 串类
+    # 段起点赋值 + 段内顺位；retry_info / reject_info 是段起点，不是完整 status
+    assert int(RespStatus.retry) == 0x40 and int(RespStatus.xor_error) == 0x41
+    assert int(RespStatus.retry_info) == 0x60 and int(RespStatus.ok_info) == 0x80
+    assert int(RespStatus.reject) == 0xC0 and int(RespStatus.index_error) == 0xC1
+    assert int(RespStatus.busy) == 0xC2 and int(RespStatus.cmd_unknown) == 0xC3
+    assert int(RespStatus.reject_info) == 0xE0
+    assert len(RespStatus) == 10
 
 
 def test_is_ack_tracked():

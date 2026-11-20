@@ -16,38 +16,37 @@ from .config import CONFIG
 
 logger = logging.getLogger("vex.protocol")
 
-# 帧头、帧长上限等协议适配参数一律直接读 CONFIG，不在本模块另起别名；
-# 改固件只改 config.json，不动源码。
-
 # ---------- 命令字 ----------
-# 方向视角写死在类名上：CmdPost = 主控→上位机（上行），CmdGet = 上位机→主控（下行）。
+# CmdPost = 上行命令字全集（主控→上位机 + 后端自造的 WS 内部帧），
+# CmdGet = 上位机→主控（下行）。
 
 class CmdPost(IntEnum):
-    """主控 → 上位机"""
+    """主控 → 上位机；四张目录帧集中在 0~3，与下行目录请求同号"""
 
     TunableDirectory = 0  # 调参项目录（一项一帧，burst 下发）
     MonitorDirectory = 1  # 监控项目录（一项一帧，burst 下发）
-    MonitorValue = 2  # 监控值推送（订阅后按档位周期推）
-    TunableEcho = 3  # 调参项写回确认：上位机 SetTunable 后主控回这个，带真实生效值
-    CMDDirectory = 4  # 动作命令目录（一项一帧）
-    Response = 5  # 通用响应帧：payload = [L][原话cmd][原话payload][status][尾字节]
-    #   L=payload 长度位（= payload[1:] 的总字节数），帧自带，解析只看它，不查目录推长度。
-    #   status 定位看"声明尾长是否正好吃完剩余字节"：内定err/裸拒尾长 0 → status 是最后一字节；
-    #   OK 的尾字节是二进制附加信息（如目录项数）、串模式的尾字节是原因串（长度=低6位）。
-    KeyDirectory = 6  # 按键目录（一项一帧，payload: [index][name_len][name]）
+    CMDDirectory = 2  # 动作命令目录（一项一帧）
+    KeyDirectory = 3  # 按键目录（一项一帧，payload: [index][name_len][name]）
+    MonitorValue = 4  # 监控值推送（订阅后按档位周期推）
+    Response = 5  # 通用响应帧：payload = [L][原话cmd][status][附加段][原话payload]
+
+    Status = 0xE0         # 连接状态
+    Alert = 0xE1          # giveup 结论
+    ChartSuggest = 0xE2   # 脚本曲线建议
+
     Discovery = 0xFE  # 发现/登记帧（发现期 1Hz 自报，连上后可带名字登记一次）
     Pong = 0xFF
 
 class CmdGet(IntEnum):
-    """上位机 → 主控"""
+    """上位机 → 主控；目录请求与上行目录帧同号（0~3）"""
 
     RequestTunable = 0  # 请求调参目录
     RequestMonitor = 1  # 请求监控目录
-    Subscribe = 2  # 订阅/退订监控项（payload: [index][tag]）
-    SetTunable = 3  # 写调参项（payload: [index][8B 定长值]）
-    RequestCommand = 4  # 请求动作命令目录
-    KeyEvent = 5  # 按键事件：payload [index][state]。state 是"接下来的期望电平"（1=按下 / 0=抬起）
-    RequestKeyDir = 6  # 请求按键目录（payload: [len][index...]，len=0 全量）；与上行 KeyDirectory 同号
+    RequestCommand = 2  # 请求动作命令目录
+    RequestKeyDir = 3  # 请求按键目录（payload: [len][index...]，len=0 全量）；与上行 KeyDirectory 同号
+    Subscribe = 4  # 订阅/退订监控项（payload: [index][tag]）
+    SetTunable = 5  # 写调参项（payload: [index][8B 定长值]）；与上行 Response 同值但方向相反
+    KeyEvent = 6  # 按键事件：[index][state]，1=按下 0=抬起；只有跳变算一次事件，同电平重发按幂等忽略
     Ping = 0xFF
 
 class ValueType(IntEnum):
@@ -66,30 +65,6 @@ class ValueType(IntEnum):
     OnOff = 12  # 与 Bool 同宽，语义上表示"开关"而非"真假"
     Color = 13  # 3 字节 RGB
 
-
-# ---------- 监控 tag 位域 ----------
-# 一个字节塞了四件事，上位机只有 SUB / FAST 两个 bit 有写权限：
-#   bit7  SUB   订阅开关（0=不推 1=推）
-#   bit6  FAST  推送档位（0=低速 1=高速）
-#   bit5  GETTER 下位机内部标记（取值方式），上位机不得改
-#   bit4~3 预留
-#   bit2~0 KIND 该项语义类别（1=x 2=y 3=yaw），上位机不得改
-
-MONITOR_TAG_SUB = 0x80
-MONITOR_TAG_FAST = 0x40
-MONITOR_TAG_GETTER = 0x20
-MONITOR_TAG_KIND_MASK = 0x07
-
-# ---------- 动作命令 tag 位域 ----------
-#   bit7   RANGE  1=本帧在参数定义后面附带各参数的 (min,max)，宽度按该参数类型的 value_size 定宽
-#   bit6~4 ARGC   参数个数（0~7）
-#   bit3~0 SPEC   命令类别（0=普通 1=停车）
-CMD_TAG_RANGE = 0x80
-CMD_TAG_ARGC_MASK = 0x70
-CMD_TAG_ARGC_SHIFT = 4
-CMD_TAG_SPEC_MASK = 0x0F
-
-
 class CmdSpec(IntEnum):
     Normal = 0
     Stop = 1  # 停车命令，Backend 据此识别并把它的帧提到最高优先级
@@ -99,14 +74,9 @@ class CmdSpec(IntEnum):
 # 四张目录表 index → 目录项（表本体在 hub.py）；回放帧由 build_dir_frame 现场重建，
 # 不再存原帧副本。index 由所属表的 dict key 表达，不在项里重复存。
 
-
 @dataclass
 class CmdField:
-    """动作命令的一个参数。
-
-    min/max 只在 tag 的 bit7(RANGE) 置位时才有值，且**按本字段的 type 解码、与字段同型**：
-    整型字段解成 int、float/double 解成 float，不再一律当 float32。
-    """
+    """动作命令的一个参数。"""
     type: int                               # ValueType 码；决定 value 与取值范围按什么类型解码
     name: str                               # 参数中文名（目录帧带来）
     min: float | int | None = None          # 取值下限；tag bit7(RANGE) 未置位时为 None，按 type 同型解码
@@ -121,12 +91,17 @@ class CmdTableItem:
     fields: list[CmdField] = field(default_factory=list)  
     def spec(self) -> int:
         """SPEC 位域"""
-        return self.tag & CMD_TAG_SPEC_MASK
+        return get_low(self.tag, 4)
 
     def has_range(self) -> bool:
         """RANGE 位：参数定义后是否附带各参数的 (min,max)。"""
-        return (self.tag & CMD_TAG_RANGE) != 0
+        return get_bit(self.tag, 7) != 0
 
+# ---------- 最新样本快照 ----------
+class MonitorSample(NamedTuple):
+    """monitor 表 MenuItem.value 的元素：一个监控项的最新样本"""
+    value: Any # 最新值
+    stamp_raw: int | None = None  # 该帧下位机原始 16bit 戳（不展开）；None = 只有目录初值、没推送过
 
 @dataclass
 class MenuItem:
@@ -137,7 +112,7 @@ class MenuItem:
     保证原子性）；tunable 表存裸值，会被 echo 回显覆盖成真实生效值。
     """
     type: int   # 值类型码（ValueType）：hub 解后续 value/echo 帧的唯一依据
-    tag: int    # 位标志（MONITOR_TAG_*：订阅档位、GETTER 等）
+    tag: int    # 位标志：bit7 订阅 / bit6 高速 / bit5 getter / 低3位 kind
     name: str                               # 目录项名（中文，脚本按名寻址用；协议可见）
     unit: str                               # 单位字符串（m、deg/s…），可为空串
     value: Any  # monitor: MonitorSample / tunable: 裸值（echo 回显覆盖）
@@ -156,7 +131,7 @@ class MonitorItem:
 
         帧入口与目录解析那一刻只有字节、还没有实例，走这里；目录项到场后走 is_*()。
         """
-        return ((tag & MONITOR_TAG_SUB) != 0, (tag & MONITOR_TAG_FAST) != 0)
+        return (get_bit(tag, 7) != 0, get_bit(tag, 6) != 0)
 
     def merge_tag(self, incoming: int) -> None:
         """只合并上位机的订阅/速率位，保留本机 GETTER 与 KIND（及预留位）。
@@ -169,14 +144,14 @@ class MonitorItem:
         """
         if self.item is None:
             return
-        host_bits = MONITOR_TAG_SUB | MONITOR_TAG_FAST
+        host_bits = 0b10000000 | 0b01000000
         self.item.tag = (incoming & host_bits) | (self.item.tag & (~host_bits & 0xFF))
 
     def is_subscribed(self) -> bool:
-        return self.item is not None and (self.item.tag & MONITOR_TAG_SUB) != 0
+        return self.item is not None and get_bit(self.item.tag, 7) != 0
 
     def is_fast(self) -> bool:
-        return self.item is not None and (self.item.tag & MONITOR_TAG_FAST) != 0
+        return self.item is not None and get_bit(self.item.tag, 6) != 0
 
     def aggregate(self) -> tuple[bool, bool]:
         """多来源意图 → 单一档位"""
@@ -184,115 +159,81 @@ class MonitorItem:
         any_fast = any(v[1] for v in self.tagdict.values() if v[0])
         return (any_sub, any_fast)
 
-
-# ---------- 最新样本快照 ----------
-class MonitorSample(NamedTuple):
-    """monitor 表 MenuItem.value 的元素：一个监控项的最新样本"""
-    value: Any # 最新值
-    stamp_raw: int | None = None  # 该帧下位机原始 16bit 戳（不展开）；None = 只有目录初值、没推送过
-
-
-# ---------- 动作命令段 ----------
-# 动作命令段默认 0x80~0x9F（config.cmd_action_min/max），目录帧按需动态下发，
-# 命令字不在小枚举里——协议层按段判定。目录补发上限是 config.req_list_max，
-# 超出固件整帧拒绝，主机端应改走全量重拉。这些值一律直接读 CONFIG，不另起别名。
-
 # ---------- 通用响应帧（CmdPost.Response）----------
 # 帧格式: A5 | 05 | L | 原话cmd | status | 附加段 | 原话payload | XOR
 #   L 覆盖本字节之后到校验前的全部字节（最小 2 = 原话cmd + status），收 1B 即定帧长。
-#   status 固定在 p[2]。附加段长度由 status 自己给出，不用反推：
-#     0x00                   OK 无附加段（传完通知 / 通用 OK）
-#     0x80（OK+info）/ 内定err类       [len][data...]，len=0 即不带内容
-#     串类                   裸串 data...，长度 = status & 0x3F（低 6 位就是串长）
-#   原话payload 在帧尾、只做 ACK 匹配，长度由 L 反推；长度为 0 = 匹配该 cmd 全部。
-# status 按范围分四类 + 两个 OK 特殊点（位运算同构）：
-#   0x00      OK，无 info（目录传完通知 / 通用 OK）
-#   0x80      OK + info（整表请求收到即回，info = 1B 表内总项数）
-#   0x01~0x3F 需补发+串类      0x40~0x7F 需补发+内定err类
-#   0x81~0xBF 明确拒绝+串类    0xC0~0xFF 明确拒绝+内定err类
-#   OK 族 = (status & 0x7F) == 0；其余 &0x80 判类别、&0x40 判串/err。
-#   低 6 位两类都有实义：串类 = 串长(1~63)，内定err类 = err号(0~63)。
+#   status 固定在 p[2]。附加段长度由 status 位运算得出，帧里不带 [len]：
+#     0x00                   0B
+#     0x80                   [1B len][变长 data]，通用容器、不限于目录（唯一自描述分支）
+#     串类                    status & 0x3F（裸串）
+#     内定err·bit5=0         0B（纯裸 status，低5位 = err号）
+#     内定err·bit5=1         (status & 0x1F) + 1（定长 info，低5位是长度-1）
+#   原话payload 在帧尾、只做 ACK 匹配
+#   0x00 OK 无 info / 0x80 OK+info 容器
+#   0x01~0x3F 需补发+串类 / 0x81~0xBF 明确拒绝+串类
+#   0x40~0x5F 需补发+内定err·无info / 0xC0~0xDF 拒绝+内定err·无info
+#   0x60~0x7F 需补发+内定err·有info / 0xE0~0xFF 拒绝+内定err·有info
 
-RESP_OK = 0x00
-RESP_OK_INFO = 0x80               # OK + info（整表请求收到即回，带表项数）
-RESP_OK_FAMILY_MASK = 0x7F       # status & 0x7F == 0 即 OK 族（0x00 / 0x80）
-RESP_CLASS_MASK = 0x80           # 非 OK 族时 bit7 类别
-RESP_MODE_MASK = 0x40            # 非 OK 族时 bit6 串类/内定err类
-RESP_PAYLOAD_MASK = 0x3F
+def get_bit(v: int, n: int) -> int: # n是最低位算起
+    return (v >> n) & 1
 
+def get_low(v: int, n: int) -> int:
+    return v & ((1 << n) - 1)
 
-class RespErrRetry(IntEnum):
-    """需补发类内定err（status = 0x40 | n）"""
-
-    Generic = 0  # 通用重试
-    Checksum = 1  # 校验失败（回显字节可疑，仅作线索）
-    PoolFull = 2  # 目录补发池空间不足：info[0]=当前空余字节数，按空余量等待重发
-
-
-class RespErrReject(IntEnum):
-    """拒绝类内定err（status = 0xC0 | n）"""
-
-    Generic = 0  # 通用拒绝
-    IndexRange = 1  # 下标超表（Subscribe/SetTunable）——该做的是刷目录
-    Busy = 2  # 动作命令被 is_busy 拒绝——该等当前动作跑完
-    UnknownCmd = 3  # 命令字未注册——重发无意义，收到即终局
-    InFlight = 4  # 同表全量/增量在途：这条增量无意义，不重发（info[0]=当前空余字节数）
+class RespStatus(IntEnum):
+    """通用响应帧 status 全字节；与 include/communication.h 的 RespStatus 同名同值。"""
+    ok = 0x00           # OK（无 info 段）
+    retry = 0x40         # 需补发·通用
+    xor_error = 0x41     # 需补发·校验失败（回显字节可疑，仅作线索）
+    retry_info = 0x60    # 需补发·有 info（1B 池空余）
+    ok_info = 0x80       # OK + [1B len][变长 data] 通用容器
+    reject = 0xC0        # 拒绝·通用
+    index_error = 0xC1   # 拒绝·下标超表——该做的是刷目录
+    busy = 0xC2          # 拒绝·忙——该等当前动作跑完
+    cmd_unknown = 0xC3   # 拒绝·命令字未注册——重发无意义，收到即终局
+    reject_info = 0xE0   # 拒绝·有 info（1B 上限）
 
 
-# 内定err → 中文名（status 全字节为键；与 communication.h / protocol.ts 同步）
-# 内定err 类的附加段是 [len][data]：0x42 / 0xC4 带 1B 池空余，其余 len=0 不带内容；
-# 不带该 info 的固件按原逻辑处理，info 为空即视为"没有该能力"。
-_RESP_ERR_NAMES_ZH = {
-    0x40 | RespErrRetry.Generic: "通用重试",
-    0x40 | RespErrRetry.Checksum: "校验失败",
-    0x40 | RespErrRetry.PoolFull: "目录补发池满",
-    0xC0 | RespErrReject.Generic: "通用拒绝",
-    0xC0 | RespErrReject.IndexRange: "下标超表",
-    0xC0 | RespErrReject.Busy: "忙",
-    0xC0 | RespErrReject.UnknownCmd: "命令字未注册",
-    0xC0 | RespErrReject.InFlight: "同表目录在途",
-}
-
+def respond_info_len(status: int) -> int:
+    """附加段字节数：纯位运算，帧内不自描述（0x80 的 [len] 由 decode_response 单独读）。"""
+    if get_low(status, 7) == 0:
+        return 0
+    if get_bit(status, 6):
+        return get_low(status, 5) + 1 if get_bit(status, 5) else 0
+    return get_low(status, 6)
 
 def decode_response(p: bytes) -> tuple[int, bytes, int, bytes] | None:
     """解 Response 帧 payload：[L][原话cmd][status][附加段][原话payload]。
 
-    status 固定在 p[2]，附加段长度由 status 自己给出：
-      0x00                 无
-      0x80（OK+info）/ 内定err类     [len][data...]（返回 data，不含长度字节）
-      串类                 裸串（长度 = status & 0x3F，返回整段）
-    原话payload 在帧尾、长度由 L 反推；长度 0 表示「无回显 = 匹配该 cmd 全部」。
-    不看命令字、不读原话payload 的内容，整帧自描述。L 与实际长度不符返回 None。
+    树形：先读 p[1] 原话cmd（业务层据此分派），再读 p[2] status；
+    附加段长度由 status 位运算得出（见 respond_info_len），帧尾剩余即原话payload。
+    0x80 是唯一自描述分支：附加段 = [1B len][变长 data]，返回 data（不含 len 字节）。
+    长度 0 表示「无回显 = 匹配该 cmd 全部」。L 不符或附加段越界返回 None。
     """
     if len(p) < 3 or p[0] < 2 or p[0] != len(p) - 1:
         return None
     echo_cmd = p[1]
     status = p[2]
-    off = 3
-    info = b""
-    if status != RESP_OK:
-        if status == RESP_OK_INFO or (status & RESP_MODE_MASK):
-            if off >= len(p):
-                return None  # 缺 len
-            n = p[off]
-            off += 1 + n
-            if off > len(p):
-                return None  # len 越出帧外
-            info = bytes(p[4:off])
-        else:
-            off += status & RESP_PAYLOAD_MASK  # 串类：低 6 位就是串长，不带长度前缀
-            if off > len(p):
-                return None
-            info = bytes(p[3:off])
-    return (echo_cmd, bytes(p[off:]), status, info)
+    body = p[3:]
+    if status == RespStatus.ok_info:
+        if not body:
+            return None
+        n = 1 + body[0]
+        if n > len(body):
+            return None
+        return (echo_cmd, bytes(body[n:]), status, bytes(body[1:n]))
+    n = respond_info_len(status)
+    if n > len(body):
+        return None
+    return (echo_cmd, bytes(body[n:]), status, bytes(body[:n]))
 
 
 
 def is_ack_tracked(cmd: int) -> bool:
     """哪些下行帧需要 Response 确认：目录请求/订阅/调参写入/按键事件 + 整个动作命令段。
 
-    Ping 有 Pong、SetTunable 成功有 TunableEcho（显式回应）不跟踪；但调参被拒时
-    无回显兜底，固件会补拒绝帧，所以 SetTunable 也在表里（TunableEcho 兼作确认）。
+    Ping 有 Pong（由 TransportBridge 心跳结算）不跟踪；SetTunable 成功/失败
+    与其余下行帧一样统一走 Response。
     按键事件（KeyEvent）与动作命令同等待遇：固件处理完必须回 Response，
     否则后端按 ACK_TIMEOUT_CMD_S 原帧重发（见 docs/代码补充注释/07-Backend-传输与回执.md）。
     """
@@ -321,7 +262,6 @@ def value_size(type_: int) -> int:
     if type_ == ValueType.Color:
         return 3
     return 0 
-
 
 def decode_value(data: bytes, off: int, type_: int) -> Any:
     """按类型从小端字节流解码；调用方保证剩余字节足够。"""
@@ -419,8 +359,6 @@ def encode_value8(type_: int, value: Any) -> bytes:
         buf[0] = 1 if n else 0
     return bytes(buf)
 
-# ---------- 组帧 ----------
-
 def build_frame(cmd: int, payload: bytes = b"") -> bytes:
     """组一帧：A5 | Cmd | Payload | XOR。XOR 从 Cmd 起（不含 A5）逐字节异或。"""
     xor = cmd
@@ -468,19 +406,11 @@ def build_dir_frame(req_cmd: int, index: int, item) -> bytes:
     return build_frame(req_cmd, payload)
 
 
-# ---------- 上位机内部段：后端 → 前端 WS 的帧（不下发主控）----------
-# 0xE0~0xEF 只在上位机两端使用：这些帧由后端自己造，永远不到下位机，
-# 因此不写进 include/communication.h，下位机不需要认识。
-# 帧仍走 A5 | Cmd | Payload | XOR，但作为独立 WS 二进制消息发送，
-# 不混进下位机原始字节流（前端 onmessage 按 Cmd 先截下来）。
-CMD_UI_STATUS = 0xE0
-CMD_UI_ALERT = 0xE1
-CMD_UI_CHART_SUGGEST = 0xE2
-
-# status 三态：前端把 idle/connecting/disconnected 都归一成"连接中"
-UI_STATE_CONNECTING = 0
-UI_STATE_CONNECTED = 1
-UI_STATE_ERROR = 2
+class UiState(IntEnum):
+    """uiStatus 帧 payload 的 state 三态；前端把 idle/connecting/disconnected 都归一成连接中。"""
+    Connecting = 0
+    Connected = 1
+    Error = 2
 
 
 def _ui_tail(extra: bytes) -> bytes:
@@ -491,41 +421,36 @@ def _ui_tail(extra: bytes) -> bytes:
 
 def build_ui_status(state: int) -> bytes:
     """A5 E0 <state:1B>[L=0] XOR。文案由前端按 state 造。"""
-    return build_frame(CMD_UI_STATUS, bytes([state & 0xFF]) + _ui_tail(b""))
+    return build_frame(CmdPost.Status, bytes([state & 0xFF]) + _ui_tail(b""))
 
 
 def build_ui_alert(cmd: int) -> bytes:
     """A5 E1 <cmd:1B>[L=0] XOR。level 恒 giveup（后端只推前端看不见的结论），不占字节。"""
-    return build_frame(CMD_UI_ALERT, bytes([cmd & 0xFF]) + _ui_tail(b""))
-
-
-# 曲线建议帧容量：与前端 protocol.ts 的 UI_SUGGEST_MAX_* 同名同值，
-# 也对应 config.json 的 max_groups / max_items（桌面端 4 通道 × 4 条 = 16）。
-# 手机端是单通道 5 条，不消费建议帧。
-UI_SUGGEST_MAX_GROUPS = 4
-UI_SUGGEST_MAX_ITEMS = 4
+    return build_frame(CmdPost.Alert, bytes([cmd & 0xFF]) + _ui_tail(b""))
 
 
 def build_ui_chart_suggest(groups, source: str = "", note: str = "") -> bytes:
-    """A5 E2 <len1><idx…> … <len4><idx…> <extralen><extra> XOR。
+    """A5 E2 <len1><idx…> … <lenN><idx…> <extralen><extra> XOR。
 
     groups: [[index, ...], ...]，与前端 number[][] 同构。
-    变长 TLV：固定 4 组，每组 1 个长度字节 + 该组 index（上限 UI_SUGGEST_MAX_ITEMS）；
-    len=0 表示该通道清空。组数与每组上限由前后端同名常数决定。
+    变长 TLV：固定 CONFIG.max_groups 组，每组 1 个长度字节 + 该组 index
+    （上限 CONFIG.max_items）；len=0 表示该通道清空。组数就是帧布局，
+    改 config.json 的 max_groups/max_items 必须同步前端 UI_SUGGEST_MAX_*。
+    手机端单通道 5 条、不消费建议帧。
     extra = [src_len][source UTF-8][note_len][note UTF-8]，说明建议来源与理由。
     """
     payload = bytearray()
-    used = min(len(groups), UI_SUGGEST_MAX_GROUPS)
+    used = min(len(groups), CONFIG.max_groups)
     for g in groups[:used]:
-        items = [int(it) & 0xFF for it in g[:UI_SUGGEST_MAX_ITEMS]]
+        items = [int(it) & 0xFF for it in g[:CONFIG.max_items]]
         payload.append(len(items))
         payload.extend(items)
-    payload.extend(b"\x00" * (UI_SUGGEST_MAX_GROUPS - used))  # 补足空组
+    payload.extend(b"\x00" * (CONFIG.max_groups - used))  # 补足空组
     src = source.encode("utf-8")[:100]
     nt = note.encode("utf-8")[:100]
     extra = bytes([len(src)]) + src + bytes([len(nt)]) + nt
     payload.extend(_ui_tail(extra))
-    return build_frame(CMD_UI_CHART_SUGGEST, bytes(payload))
+    return build_frame(CmdPost.ChartSuggest, bytes(payload))
 
 
 def decode_discovery(payload: bytes) -> tuple[bool, str | None] | None:
@@ -575,7 +500,7 @@ def subscribe(index: int, sub: bool, fast: bool) -> bytes:
     固件支持 index=0xFF 对全部监控项套同一 tag（communication.cpp），
     但后端不用：订阅档位是 per-index diff 管理的，一帧广播会抹掉项间差异。
     """
-    tag = (MONITOR_TAG_SUB if sub else 0) | (MONITOR_TAG_FAST if fast else 0)
+    tag = (0b10000000 if sub else 0) | (0b01000000 if fast else 0)
     return build_frame(CmdGet.Subscribe, bytes([index & 0xFF, tag]))
 
 
@@ -600,48 +525,6 @@ def command_send(cmd_index: int, field_types: list[int], values: list[Any]) -> b
 
 # ---------- 帧解析状态机 ----------
 
-class _RxState(IntEnum):
-    WaitHead = 0  # 找 A5
-    WaitCmd = 1  # 收命令字
-    WaitData = 2  # 收 payload（长度靠试算）
-    WaitXor = 3  # 收校验字节
-
-
-def _table_frame_len(p: bytes, length: int) -> int:
-    """试算调参/监控目录帧 payload 总长；不够返回 -1。
-
-    payload 布局（下位机 communication.h 的 send_tunable/monitor_dir 对应）：
-        [0] index
-        [1] type     值类型（ValueType 编号）
-        [2] tag      监控项才有意义：SUB/FAST/GETTER/KIND 位域
-        [3] name_len
-        [4..] name   UTF-8 中文名，如"左0转速"
-        [..] unit_len
-        [..] unit    单位串，如"rpm"
-        [..] value   按 type 宽度（value_size）
-    返回 -1 = 字节还不够算出总长，调用方继续等下一批。
-    """
-    if length < 4:
-        return -1
-    name_len = p[3]
-    unit_len_at = 4 + name_len
-    if length < unit_len_at + 1:
-        return -1
-    return 5 + name_len + p[unit_len_at] + value_size(p[1])
-
-def _cmd_table_frame_len(p: bytes, length: int) -> int:
-    """动作命令目录帧 payload 总长；不够返回 -1。
-
-    帧头 2B 就是"后续内容长度"（小端 uint16），所以直接 2 + 该值，不用遍历字段走查：
-    [内容长度2B][命令字][tag][名长][名][参数量]([类型][字段名长][字段名])×N[bit7=1时:(min,max)×N]
-    之所以由下位机给长度：min/max 改成按字段类型定宽后，长度要按各字段 value_size 累加，
-    让上位机再实现一遍这套走查纯属折磨（且容易与下位机不一致）。
-    """
-    if length < 2:
-        return -1
-    return 2 + int.from_bytes(p[0:2], "little")
-
-
 class FrameParser:
     """与 TS FrameParser 同构的逐字节状态机：喂串口 chunk，吐 (cmd, payload)。
 
@@ -650,8 +533,32 @@ class FrameParser:
     目录表是类型真源，本类不存任何类型状态，也不认识任何业务结构。
     """
 
+    class _RxState(IntEnum):
+        WaitHead = 0  # 找 A5
+        WaitCmd = 1  # 收命令字
+        WaitData = 2  # 收 payload（长度靠试算）
+        WaitXor = 3  # 收校验字节
+
+    @staticmethod
+    def _table_frame_len(p: bytes, length: int) -> int:
+        """试算调参/监控目录帧 payload 总长；不够返回 -1。"""
+        if length < 4:
+            return -1
+        name_len = p[3]
+        unit_len_at = 4 + name_len
+        if length < unit_len_at + 1:
+            return -1
+        return 5 + name_len + p[unit_len_at] + value_size(p[1])
+
+    @staticmethod
+    def _cmd_table_frame_len(p: bytes, length: int) -> int:
+        """动作命令目录帧 payload 总长；不够返回 -1。"""
+        if length < 2:
+            return -1
+        return 2 + int.from_bytes(p[0:2], "little")
+
     def __init__(self) -> None:
-        self.state = _RxState.WaitHead
+        self.state = self._RxState.WaitHead
         '''当前状态'''
         
         self.cmd = 0
@@ -676,10 +583,10 @@ class FrameParser:
         on_frame: 完整帧出口 (cmd, payload)，payload 已剥掉帧头/命令字/校验
         """
         for b in chunk:
-            if self.state == _RxState.WaitHead:
+            if self.state == self._RxState.WaitHead:
                 if b == CONFIG.frame_head:
-                    self.state = _RxState.WaitCmd
-            elif self.state == _RxState.WaitCmd:
+                    self.state = self._RxState.WaitCmd
+            elif self.state == self._RxState.WaitCmd:
                 self.cmd = b
                 self.len = 0
                 self.xor = b
@@ -687,15 +594,15 @@ class FrameParser:
                 # 不在枚举里的字节立刻回找帧头，不能当"有 payload 的帧"收——否则
                 # expect=-1 会一路吞到 config.max_payload，把后面几帧真数据一起吃掉。
                 if b not in CmdPost:
-                    self.state = _RxState.WaitHead
+                    self.state = self._RxState.WaitHead
                 elif b == CmdPost.Pong:
-                    self.state = _RxState.WaitXor    # 唯一零 payload 帧：A5 FF FF
+                    self.state = self._RxState.WaitXor    # 唯一零 payload 帧：A5 FF FF
                 else:
                     self.expect = -1                 # 其余都有 payload，长度边收边试算
-                    self.state = _RxState.WaitData
-            elif self.state == _RxState.WaitData:
+                    self.state = self._RxState.WaitData
+            elif self.state == self._RxState.WaitData:
                 if self.len >= CONFIG.max_payload:
-                    self.state = _RxState.WaitHead
+                    self.state = self._RxState.WaitHead
                     continue
                 self.payload[self.len] = b
                 self.len += 1
@@ -712,7 +619,7 @@ class FrameParser:
                     if self.cmd == CmdPost.Discovery:
                         # 0xFE 定长：body 必须是 HDU 魔数 + len + name，前 3 字节逐一核对魔数。
                         if self.len <= 3 and self.payload[self.len - 1] != ord(CONFIG.discovery_magic[self.len - 1]):
-                            self.state = _RxState.WaitHead
+                            self.state = self._RxState.WaitHead
                             logger.warning("丢弃非法发现帧：魔数不匹配 payload=%r",
                                            bytes(self.payload[: self.len]))
                         elif self.len == 4:
@@ -722,7 +629,7 @@ class FrameParser:
                             elif name_len <= CONFIG.discovery_name_max:
                                 self.expect = 4 + name_len
                             else:
-                                self.state = _RxState.WaitHead
+                                self.state = self._RxState.WaitHead
                                 logger.warning("丢弃非法发现帧：名长非法 %d payload=%r",
                                                name_len, bytes(self.payload[: self.len]))
                     elif self.cmd == CmdPost.MonitorValue:
@@ -732,43 +639,36 @@ class FrameParser:
                         # ——直接回找帧头，不猜长度（猜 expect=1 会多吞 2 字节；
                         # 旧代码留着 expect=-1 更是一路吞到 config.max_payload 才重同步）
                         if self.payload[0] == 0:
-                            self.state = _RxState.WaitHead
+                            self.state = self._RxState.WaitHead
                         else:
                             self.expect = 1 + self.payload[0] # len 只算它后面那些字节，加上 len 自身才是总长
-                    elif self.cmd == CmdPost.TunableEcho:
-                        # [type][index][value]：type 前缀即宽度，解帧不查目录
-                        sz = value_size(self.payload[0])
-                        if sz == 0:
-                            self.state = _RxState.WaitHead  # 不认识的值类型：当错误帧重找 A5
-                        else:
-                            self.expect = 2 + sz
                     elif self.cmd == CmdPost.KeyDirectory:
                         # [index][name_len][name]：name_len 1~16，收够 2B 即可定长。
                         # 必须在下面的 _table_frame_len 兜底之前判定——按键帧布局与调参/监控目录不同
                         if self.len >= 2:
                             name_len = self.payload[1]
                             if name_len == 0 or name_len > 16:
-                                self.state = _RxState.WaitHead
+                                self.state = self._RxState.WaitHead
                             else:
                                 self.expect = 2 + name_len
                     elif self.cmd == CmdPost.CMDDirectory:
-                        total = _cmd_table_frame_len(bytes(self.payload[: self.len]), self.len)
+                        total = self._cmd_table_frame_len(bytes(self.payload[: self.len]), self.len)
                         if total >= 0:
                             self.expect = total
                     elif self.cmd == CmdPost.Response:
                         # payloadlen 最小 2（原话cmd+status），0/1 = 流错位，回找帧头不猜长度
                         if self.payload[0] < 2:
-                            self.state = _RxState.WaitHead
+                            self.state = self._RxState.WaitHead
                         else:
                             self.expect = 1 + self.payload[0]
                     else:
-                        total = _table_frame_len(bytes(self.payload[: self.len]), self.len)
+                        total = self._table_frame_len(bytes(self.payload[: self.len]), self.len)
                         if total >= 0:
                             self.expect = total
                 if self.expect > 0 and self.len >= self.expect:
-                    self.state = _RxState.WaitXor
-            elif self.state == _RxState.WaitXor:
-                self.state = _RxState.WaitHead
+                    self.state = self._RxState.WaitXor
+            elif self.state == self._RxState.WaitXor:
+                self.state = self._RxState.WaitHead
                 if (self.xor ^ b) == 0:
                     on_frame(self.cmd, bytes(self.payload[: self.len]))
                 elif self.cmd == CmdPost.Discovery:

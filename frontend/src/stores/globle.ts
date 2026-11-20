@@ -8,7 +8,6 @@ import { currentWsUrl, fetchDirStatus, normalizeBackendUrl, shortBackendUrl } fr
 import {
   loadPrefs,
   savePrefs,
-  type Prefs,
   FRAME_HEAD_DEFAULT,
   MAX_PAYLOAD_CAP,
   MAX_PAYLOAD_MIN,
@@ -21,8 +20,6 @@ import {
   CmdSpec,
   cmdSpec,
   FrameParser,
-  MONITOR_TAG_FAST,
-  MONITOR_TAG_SUB,
   MonitorKind,
   ValueType,
   requestMonitor,
@@ -40,11 +37,9 @@ import {
   formatFloat32,
   typeName,
   valueSize,
-  RESP_CLASS_MASK,
-  RESP_OK_FAMILY_MASK,
-  RESP_OK_INFO,
-  RESP_MODE_MASK,
-  RESP_PAYLOAD_MASK,
+  getBit,
+  getLow,
+  RespStatus,
   RESP_ERR_NAMES_ZH,
   type DirItem,
   type CmdDirItem,
@@ -68,9 +63,14 @@ export const backendUrl = ref(loadPrefs().backendUrl ?? currentWsUrl())
 export const backendUrlShort = computed(() => shortBackendUrl(backendUrl.value))
 export const connState = ref(serialClient.state)
 export const connected = computed(() => connState.value === 'connected')
-export const statusText = ref(
-  serialSupported.value ? '未连接' : '浏览器不支持 Web Serial，请使用 Chrome / Edge',
+/** 串口不可用时的提示：http 页面（非 localhost）浏览器直接隐藏 navigator.serial，
+ *  这时不是浏览器不行，而是缺安全上下文，要指到 HTTPS 或本地运行 */
+export const serialBlockedText = ref(
+  window.isSecureContext
+    ? '浏览器不支持 Web Serial，请使用 Chrome / Edge'
+    : '当前页面非 HTTPS，浏览器已隐藏串口接口；实机连接需 HTTPS 或本地运行',
 )
+export const statusText = ref(serialSupported.value ? '未连接' : serialBlockedText.value)
 /** User 口是 USB CDC，波特率无实际意义，固定值仅为满足 Web Serial API */
 export const baud = BAUD_CDC
 /** 顶栏"自动连接"开关（持久化）：页面加载与断线后自动重连 */
@@ -203,6 +203,7 @@ const BUILTIN_CMD_NAMES: Record<number, string> = {
   [CmdGet.RequestKeyDir]: '请求按键目录',
   [CmdGet.Subscribe]: '订阅监控项',
   [CmdGet.SetTunable]: '写调参项',
+  [CmdGet.KeyEvent]: '按键事件',
   [CmdGet.Ping]: '心跳',
 }
 
@@ -242,12 +243,75 @@ async function sendFrame(frame: Uint8Array, label: string, quiet = false): Promi
 }
 
 /**
- * 按键事件统一出口：A5 05 <index> <state> XOR，state 1=按下 0=抬起。
- * 按住期间由 keyInput 每 100ms 重发，quiet 避免刷诊断日志；计数仍由 sendFrame 累加一次。
+ * 按键事件统一出口：A5 06 <index> <state> XOR，state 1=按下 0=抬起。
+ * 只在边沿变化时调用；按住不重发。
+ * WebSerial 直连模式：发完等固件 Response，100ms 没回执补发同一帧，最多 3 次；
+ * 后端模式：重发由 backend 的待确认表负责，前端不重复做。
  */
+const KEY_ACK_TIMEOUT_MS = 100
+const KEY_ACK_RETRIES = 3
+interface PendingKeyAck {
+  state: 0 | 1
+  timer: number
+}
+/** index → 待确认按键事件：同一 index 只保留最新目标电平，旧电平的补发随新事件作废 */
+const pendingKeyAcks = new Map<number, PendingKeyAck>()
+
+function clearKeyAck(index: number): void {
+  const p = pendingKeyAcks.get(index)
+  if (p) clearTimeout(p.timer)
+  pendingKeyAcks.delete(index)
+}
+
+function clearAllKeyAcks(): void {
+  for (const p of pendingKeyAcks.values()) clearTimeout(p.timer)
+  pendingKeyAcks.clear()
+}
+
+/** 固件回执结算：只有状态匹配才清，旧电平的迟到回执不碰新事件 */
+function settleKeyAck(index: number, state: 0 | 1): void {
+  const p = pendingKeyAcks.get(index)
+  if (!p || p.state !== state) return
+  clearKeyAck(index)
+}
+
+/** 发送失败：只清自己这一条，别误删同 index 已经发出的新电平 */
+function dropKeyAck(index: number, state: 0 | 1): void {
+  const p = pendingKeyAcks.get(index)
+  if (!p || p.state !== state) return
+  clearKeyAck(index)
+}
+
+/** 挂下一次补发；入口先登记再发送，回执即使抢在 await 前到达也能正常结算 */
+function armKeyAck(index: number, state: 0 | 1, retries: number): void {
+  const p = pendingKeyAcks.get(index)
+  if (!p || p.state !== state) return
+  if (retries <= 0) {
+    clearKeyAck(index)
+    pushDiag('ERR', `按键 #${index} 事件未确认（已补发 ${KEY_ACK_RETRIES} 次）`)
+    return
+  }
+  if (p.timer !== 0) clearTimeout(p.timer) // 老定时器先撤，避免同一条目挂两只表
+  p.timer = window.setTimeout(() => {
+    const cur = pendingKeyAcks.get(index)
+    if (!cur || cur.state !== state) return
+    void sendFrame(buildFrame(CmdGet.KeyEvent, [index, state]), '按键事件', true)
+    armKeyAck(index, state, retries - 1)
+  }, KEY_ACK_TIMEOUT_MS)
+}
+
 export async function sendKeyEvent(index: number, state: 0 | 1): Promise<boolean> {
   if (!connected.value) return false
-  return sendFrame(buildFrame(CmdGet.KeyEvent, [index, state]), '按键事件', true)
+  clearKeyAck(index) // 新边沿覆盖旧待确认
+  const track = !serialClient.isBackend
+  if (track) pendingKeyAcks.set(index, { state, timer: 0 })
+  const ok = await sendFrame(buildFrame(CmdGet.KeyEvent, [index, state]), '按键事件', true)
+  if (!ok) {
+    dropKeyAck(index, state)
+    return false
+  }
+  if (track) armKeyAck(index, state, KEY_ACK_RETRIES)
+  return true
 }
 
 /* ===== 心跳：连上后每 80ms 发 Ping，主控回 Pong；主控 300ms 收不到会停推监控值并收车 ===== */
@@ -371,7 +435,7 @@ export function selectMonitor(index: number | null): void {
   selectedMonitorIndex.value = index
   if (index !== null) selectedTunableIndex.value = null
 }
-/** index→超时计时器：超时还没收到 TunableEcho 就判失败，避免一直转圈 */
+/** index→超时计时器：超时还没收到 SetTunable 的 Response 就判失败，避免一直转圈 */
 const setTimers = new Map<number, number>()
 const SET_ACK_TIMEOUT_MS = 2000
 /** 监控量最新值，由 50ms 定时刷新从高频原始缓冲搬运（避免 100Hz 直接触发响应式） */
@@ -944,19 +1008,6 @@ function handleEvent(e: RxEvent): void {
     )
     return
   }
-  if (e.kind === 'echo') {
-    // 调参回显：值是主控从内存重读的真实生效值，直接覆盖目录行
-    const item = tunableMap[e.index]
-    if (item) item.value = e.value
-    const old = setTimers.get(e.index)
-    if (old !== undefined) {
-      clearTimeout(old)
-      setTimers.delete(e.index)
-    }
-    pendingTunable.delete(e.index)
-    pushDiag('EVT', `调参 #${e.index} 已确认：${item ? formatValue(item, e.value) : e.value}`)
-    return
-  }
   if (e.kind === 'keyDirectory') {
     // 按键目录：一条按键一帧，按 index 存表（S1 不做 UI，只存储）
     keyMap[e.item.index] = e.item
@@ -969,26 +1020,49 @@ function handleEvent(e: RxEvent): void {
     return
   }
   if (e.kind === 'response') {
-    // 通用响应帧（固件回执）：前端只观察——补发/重试在后端待确认表里做。
+    // 通用响应帧（固件回执）：WebSerial 直连模式在这里结算按键事件的 100ms 补发；
+    // backend 模式的补发/重试由后端待确认表负责。
     // OK 只记诊断日志（每帧都记会淹没什么都看不出来的关键事件）；
     // 非 OK（拒绝/需补发）记 ERR 并弹 toast——"命令发了车没动"必须当场看得见
+    if (e.echoCmd === CmdGet.KeyEvent && e.echoPayload.length >= 2) {
+      // 直连模式的按键补发结算：状态匹配才清，旧电平回执不碰新事件。
+      // OK 与明确拒绝都结算（拒绝重发也不会成功）；只有"需补发"类（低7位非0 且 bit7=0）
+      // 保留待确认，等 100ms 定时器重发。
+      const retryable = getLow(e.status, 7) !== 0 && getBit(e.status, 7) === 0
+      if (!retryable)
+        settleKeyAck(e.echoPayload[0]!, e.echoPayload[1]! === 1 ? 1 : 0)
+    }
     const label = cmdLabel(e.echoCmd, e.echoPayload)
-    if ((e.status & RESP_OK_FAMILY_MASK) === 0) {
+    if (getLow(e.status, 7) === 0) {
       pushDiag('ACK', `命令 ${label} 已确认`)
       const t = DIR_BY_REQ[e.echoCmd]
-      if (t && e.status === RESP_OK_INFO && e.reason.length > 0) dirStatus[t].expected = e.reason[0]!
+      if (t && e.status === RespStatus.ok_info && e.reason.length > 0) dirStatus[t].expected = e.reason[0]!
+      // SetTunable 统一走 Response：原话 payload 首字节是 index，据此结算本地"等待确认"
+      if (e.echoCmd === CmdGet.SetTunable && e.echoPayload.length > 0) {
+        const idx = e.echoPayload[0]!
+        const old = setTimers.get(idx)
+        if (old !== undefined) {
+          clearTimeout(old)
+          setTimers.delete(idx)
+        }
+        pendingTunable.delete(idx)
+        pushDiag('EVT', `调参 #${idx} 已确认`)
+      }
     } else {
-      // 状态码 → 一句人话：内定 err 查中文表（全字节为键），串模式给原文
+      // 状态码 → 一句人话：低5位只在 bit5=0 时才是 err 号；
+      // bit5=1 时是 info 长度-1，按大类给结论，info 由业务层按 cmd 消费
       let text: string
-      if (e.status & RESP_MODE_MASK) {
-        const code = e.status & RESP_PAYLOAD_MASK
+      if (getBit(e.status, 6) && !getBit(e.status, 5)) {
+        const code = getLow(e.status, 5)
         const name = RESP_ERR_NAMES_ZH[e.status]
         text = name ? `${name}(内定err#${code})` : `未知内定err#${code}`
+      } else if (getBit(e.status, 6)) {
+        text = getBit(e.status, 7) ? '拒绝·带附加信息' : '需补发·带附加信息'
       } else {
         text = new TextDecoder('utf-8').decode(e.reason) || '(空)'
       }
       pushDiag('ERR', `命令 ${label}：${text}`)
-      pushAlert(e.status & RESP_CLASS_MASK ? 'reject' : 'retry', `${label}：${text}`)
+      pushAlert(getBit(e.status, 7) ? 'reject' : 'retry', `${label}：${text}`)
     }
     return
   }
@@ -1081,6 +1155,7 @@ serialClient.onStatus = (state, message) => {
   } else {
     stopPing() // 断开/连接中/出错都停心跳，避免向已关闭的端口写
     clearPendingTunable() // 待确认的写参也全部作废
+    clearAllKeyAcks() // 按键事件的补发同样作废，重连后不补旧边沿
     clearDirStatus() // 目录完整性只属于当前后端会话
     selectedTunableIndex.value = null
     selectedMonitorIndex.value = null
@@ -1152,7 +1227,7 @@ export async function setDemoMode(on: boolean): Promise<void> {
   savePrefs({ demo: on, backend: serialClient.isBackend })
 }
 
-/** 顶栏「后端」开关：切到本机 Python backend（ws://127.0.0.1:8000），与演示互斥 */
+/** 顶栏「后端」开关：切到 Python backend（地址按页面来源推导、设置页可覆盖），与演示互斥 */
 export async function setBackendMode(on: boolean): Promise<void> {
   if (on && demoMode.value) await serialClient.setDemoMode(false)
   await serialClient.setBackendMode(on)
@@ -1296,9 +1371,9 @@ async function sendSubscribe(index: number, sub: boolean, fast: boolean): Promis
   if (monitorMap[index]) {
     const old = monitorMap[index]!.tag
     monitorMap[index]!.tag =
-      (old & ~(MONITOR_TAG_SUB | MONITOR_TAG_FAST)) |
-      (sub ? MONITOR_TAG_SUB : 0) |
-      (fast ? MONITOR_TAG_FAST : 0)
+      (old & ~(0b10000000 | 0b01000000)) |
+      (sub ? 0b10000000 : 0) |
+      (fast ? 0b01000000 : 0)
   }
   return true
 }
@@ -1311,7 +1386,7 @@ export async function setSubscription(index: number, sub: boolean, fast: boolean
   savePrefs({ subs: Object.fromEntries(desiredSubs) })
 }
 
-/* ===== 动作：写调参（SetTunable，以 TunableEcho 回显为确认） ===== */
+/* ===== 动作：写调参（SetTunable，以通用 Response 为确认） ===== */
 export async function setTunableValue(index: number, value: any): Promise<void> {
   if (!connected.value) return
   const item = tunableMap[index]
@@ -1319,7 +1394,7 @@ export async function setTunableValue(index: number, value: any): Promise<void> 
   if (!item || valueSize(item.type) === 0) return
   const ok = await sendFrame(setTunable(index, item.type, value), `写调参 #${index}`)
   if (!ok) return
-  // 行内进入"等待确认"；本地值不提前改，等回显回来才算数（回显可能被裁剪/换算）
+  // 行内进入"等待确认"；本地值不提前改，等 Response 回来才算数
   pendingTunable.add(index)
   const old = setTimers.get(index)
   if (old !== undefined) clearTimeout(old)
@@ -1329,7 +1404,7 @@ export async function setTunableValue(index: number, value: any): Promise<void> 
       setTimers.delete(index)
       pendingTunable.delete(index)
       statusText.value = `调参 #${index} 写入超时，未收到主控确认`
-      pushDiag('ERR', `调参 #${index} 写入后 2s 未收到回显`)
+      pushDiag('ERR', `调参 #${index} 写入后 2s 未收到 Response`)
     }, SET_ACK_TIMEOUT_MS),
   )
 }

@@ -6,42 +6,41 @@
 import {
   CmdGet,
   CmdPost,
-  MONITOR_TAG_FAST,
-  MONITOR_TAG_SUB,
   MonitorKind,
   ValueType,
   CmdSpec,
-  CMD_TAG_ARGC_SHIFT,
-  CMD_TAG_RANGE,
-  RESP_OK,
-  RESP_OK_INFO,
-  RESP_MODE_MASK,
-  RESP_REJECT_INDEX_RANGE,
+  RespStatus,
+  getBit,
   buildFrame,
+  respInfoLen,
   tagFast,
   tagSubscribed,
 } from './protocol'
 import { loadPrefs } from './persist'
 import type { SerialTransport, TransportCallbacks } from './transport'
 
-/** 组一帧 Response（本演示源自造回执；真机由固件 send_responses 直接拼帧）。
-    帧 [L][原话cmd][status][附加段][原话payload]：0x00 无附加段；
-    0x80（OK+info）/ 内定err类 = [len][data]，串类 = 裸串且低 6 位就是串长 */
+/** 组一帧 Response（本演示源自造回执；真机由固件 send_response 直接拼帧）。
+    帧 [L][原话cmd][status][附加段][原话payload]：附加段长度由 status 决定。
+    0x80 自带 [len][data]；内定err·bit5=1 定长；串类裸串且低 6 位改成串长。 */
 function buildResponse(
   echoCmd: number,
   echoPayload: number[] = [],
-  status: number = RESP_OK,
+  status: number = RespStatus.ok,
   info: Uint8Array | number[] = [],
 ): Uint8Array {
   const data = Array.from(info)
   let body: number[]
-  if (status === RESP_OK) {
-    body = [echoCmd & 0xff, RESP_OK]
-  } else if (status === RESP_OK_INFO || (status & RESP_MODE_MASK) !== 0) {
-    body = [echoCmd & 0xff, status & 0xff, data.length & 0xff, ...data]
+  if (status === RespStatus.ok) {
+    body = [echoCmd & 0xff, RespStatus.ok]
+  } else if (status === RespStatus.ok_info) {
+    const str = data.slice(0, 0b00111111)
+    body = [echoCmd & 0xff, status, str.length, ...str]
+  } else if (getBit(status, 6) !== 0) {
+    const n = respInfoLen(status)
+    body = [echoCmd & 0xff, status & 0xff, ...Array.from({ length: n }, (_, i) => data[i] ?? 0)]
   } else {
-    const str = data.slice(0, 0x3f)
-    body = [echoCmd & 0xff, (status & 0xc0) | str.length, ...str]
+    const str = data.slice(0, 0b00111111)
+    body = [echoCmd & 0xff, (status & 0b11000000) | str.length, ...str]
   }
   body.push(...echoPayload)
   return buildFrame(CmdPost.Response, [body.length & 0xff, ...body])
@@ -56,10 +55,10 @@ interface MockItem {
 }
 
 // tag 位域与真机一致：位姿量 = SUB|FAST|KIND_*（语义由本机钉死，上位机订阅命令改不动）
-const POS_X = MONITOR_TAG_SUB | MONITOR_TAG_FAST | MonitorKind.PosX
-const POS_Y = MONITOR_TAG_SUB | MONITOR_TAG_FAST | MonitorKind.PosY
-const YAW = MONITOR_TAG_SUB | MONITOR_TAG_FAST | MonitorKind.Yaw
-const SLOW = MONITOR_TAG_SUB
+const POS_X = 0b10000000 | 0b01000000 | MonitorKind.PosX
+const POS_Y = 0b10000000 | 0b01000000 | MonitorKind.PosY
+const YAW = 0b10000000 | 0b01000000 | MonitorKind.Yaw
+const SLOW = 0b10000000
 const NONE = 0
 
 const monitorItems: MockItem[] = [
@@ -167,16 +166,16 @@ interface MockCmd {
 }
 
 const mockCommands: MockCmd[] = [
-  { index: 0x80, tag: (0 << CMD_TAG_ARGC_SHIFT) | CmdSpec.Stop, name: '停止运动', fields: [] },
-  { index: 0x81, tag: (1 << CMD_TAG_ARGC_SHIFT) | CMD_TAG_RANGE, name: '原地转向', fields: [{ type: ValueType.Float, name: '角度(度)' }], ranges: [-360, 360] },
-  { index: 0x82, tag: (1 << CMD_TAG_ARGC_SHIFT) | CMD_TAG_RANGE, name: '直行', fields: [{ type: ValueType.Float, name: '距离(米)' }], ranges: [-10, 10] },
-  { index: 0x83, tag: (3 << CMD_TAG_ARGC_SHIFT) | CMD_TAG_RANGE, name: '局部移动', fields: [
+  { index: 0x80, tag: (0 << 4) | CmdSpec.Stop, name: '停止运动', fields: [] },
+  { index: 0x81, tag: (1 << 4) | 0b10000000, name: '原地转向', fields: [{ type: ValueType.Float, name: '角度(度)' }], ranges: [-360, 360] },
+  { index: 0x82, tag: (1 << 4) | 0b10000000, name: '直行', fields: [{ type: ValueType.Float, name: '距离(米)' }], ranges: [-10, 10] },
+  { index: 0x83, tag: (3 << 4) | 0b10000000, name: '局部移动', fields: [
     { type: ValueType.Float, name: 'x前(米)' },
     { type: ValueType.Float, name: 'y右(米)' },
     { type: ValueType.Float, name: '航向(度)' },
   ], ranges: [-10, 10, -10, 10, -360, 360] },
   // 字段异型的例子：组别是 uint8_t、后面 4 个电压是 float，min/max 各自按字段类型定宽
-  { index: 0x84, tag: (5 << CMD_TAG_ARGC_SHIFT) | CMD_TAG_RANGE, name: '组开环电压', fields: [
+  { index: 0x84, tag: (5 << 4) | 0b10000000, name: '组开环电压', fields: [
     { type: ValueType.UInt8, name: '组别(0左1右)' },
     { type: ValueType.Float, name: '0号电压' },
     { type: ValueType.Float, name: '1号电压' },
@@ -196,7 +195,7 @@ function cmdDirectoryFrame(c: MockCmd): Uint8Array {
     body.push(f.type, fb.length, ...fb)
   }
   // tag bit7=1：每字段一对 min/max，宽度与类型随该字段（不再一律 float 4B）
-  if (c.tag & CMD_TAG_RANGE)
+  if (getBit(c.tag, 7))
     c.fields.forEach((f, i) => {
       appendValue(body, f.type, c.ranges![2 * i]!)
       appendValue(body, f.type, c.ranges![2 * i + 1]!)
@@ -224,7 +223,7 @@ function frame(cmd: number, payload: number[]): Uint8Array {
   return out
 }
 
-/** 拼调参/监控目录帧：[index][type][tag][名长][名][单位长][单位][值]，与真机 send_dir_batch 同构。
+/** 拼调参/监控目录帧：[index][type][tag][名长][名][单位长][单位][值]，与真机 send_column 同构。
     entries 显式带 index：全量取表内位置，补发取请求指定的下标 */
 function directoryFrames(cmd: number, entries: [number, MockItem][]): Uint8Array[] {
   return entries.map(([i, it]) => {
@@ -289,7 +288,7 @@ export class MockTransport implements SerialTransport {
     // 与真机一致的回执语义：目录请求收到即回（整表 0x80+表项数 / 局部 0x00），
     // burst 发完再回一帧无回显的传完通知；Subscribe/调参/动作命令立即回。
     // 拒绝用内定err（0xC0|n）：1=下标超表 2=忙 3=命令字未注册——演示源照实模拟
-    const respond = (echoPayload: number[], status = RESP_OK) =>
+    const respond = (echoPayload: number[], status = RespStatus.ok) =>
       this.emit(buildResponse(cmd, echoPayload, status))
     /** 目录请求 [len][index...]：len=0 全量，非0=补发指定下标；越界返回 null（整帧拒绝） */
     const parseDirReq = (total: number): { indices: number[]; echo: number[] } | null => {
@@ -303,11 +302,11 @@ export class MockTransport implements SerialTransport {
     }
     /** 收到即回：整表 0x80 + 1B 表项数，局部 0x00 */
     const respondDir = (echo: number[], count: number) =>
-      this.emit(buildResponse(cmd, echo, echo[0] === 0 ? RESP_OK_INFO : RESP_OK,
+      this.emit(buildResponse(cmd, echo, echo[0] === 0 ? RespStatus.ok_info : RespStatus.ok,
         echo[0] === 0 ? [count & 0xff] : []))
     /** burst 发完：仅 OK、无回显的传完通知，触发上位机完整性对照 */
-    const respondDirDone = () => this.emit(buildResponse(cmd, [], RESP_OK))
-    const rejectDir = () => respond(Array.from(data.subarray(2, data.length - 1)), RESP_REJECT_INDEX_RANGE)
+    const respondDirDone = () => this.emit(buildResponse(cmd, [], RespStatus.ok))
+    const rejectDir = () => respond(Array.from(data.subarray(2, data.length - 1)), RespStatus.index_error)
     if (cmd === CmdGet.RequestTunable) {
       const req = parseDirReq(tunableItems.length)
       if (!req) return rejectDir()
@@ -332,26 +331,23 @@ export class MockTransport implements SerialTransport {
       // 只合并上位机的 SUB/FAST 两位，GETTER/KIND 等本机位保留；bit7=0 即退订；index=0xFF 全部生效
       const index = data[2]!
       const incoming = data[3]!
-      const hostBits = MONITOR_TAG_SUB | MONITOR_TAG_FAST
+      const hostBits = 0b10000000 | 0b01000000
       const merge = (old: number) => (incoming & hostBits) | (old & ~hostBits & 0xff)
       if (index === 0xff) monitorItems.forEach((it) => (it.tag = merge(it.tag)))
       else if (monitorItems[index]) monitorItems[index]!.tag = merge(monitorItems[index]!.tag)
       const ok = index === 0xff || monitorItems[index] !== undefined
-      respond([index, incoming], ok ? RESP_OK : RESP_REJECT_INDEX_RANGE)
+      respond([index, incoming], ok ? RespStatus.ok : RespStatus.index_error)
     } else if (cmd === CmdGet.SetTunable) {
-      // [index][value 8B]：按类型解码写入状态，下一"拍"回 TunableEcho（成功=显式回应，
-      // 不重复回 Response）；下标越界才回拒绝帧——与固件 handle_command 同分支
+      // [index][value 8B]：成功/失败统一回 Response，原话 payload 回显即 ACK 结算依据
       const index = data[2]!
       const it = tunableItems[index]
       if (!it) {
-        respond([index, ...Array.from(data.subarray(3, 11))], RESP_REJECT_INDEX_RANGE)
+        respond([index, ...Array.from(data.subarray(3, 11))], RespStatus.index_error)
         return
       }
       const v = decodeValueLE(data.subarray(3, 11), it.type)
       tunableState[index] = v
-      const payload: number[] = [index]
-      appendValue(payload, it.type, v)
-      this.emit(frame(CmdPost.TunableEcho, payload))
+      respond(Array.from(data.subarray(2, data.length - 1)), RespStatus.ok)
     } else if (cmd === CmdGet.RequestCommand) {
       // 命令目录：按请求的下标逐条发（全量=全部），分拍发出，模拟真机分批轮转；末批后回 OK+总条数
       const req = parseDirReq(mockCommands.length)

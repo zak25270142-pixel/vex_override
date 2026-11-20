@@ -37,9 +37,7 @@ from .protocol import (
     build_ui_status,
     build_ui_alert,
     build_ui_chart_suggest,
-    UI_STATE_CONNECTING,
-    UI_STATE_CONNECTED,
-    UI_STATE_ERROR,
+    UiState,
     command_send,
     decode_response,
     decode_value,
@@ -49,14 +47,9 @@ from .protocol import (
     request_key_table,
     request_monitor,
     request_tunable,
-    RespErrReject,
-    RESP_CLASS_MASK,
-    RESP_MODE_MASK,
-    RESP_OK,
-    RESP_OK_FAMILY_MASK,
-    RESP_OK_INFO,
-    RESP_PAYLOAD_MASK,
-    _RESP_ERR_NAMES_ZH,
+    RespStatus,
+    get_bit,
+    get_low,
     set_tunable,
     subscribe,
     value_size,
@@ -66,8 +59,8 @@ from .transport_bridge import TransportBridge, Status
 
 # 后端 Status(5) → 前端 3 态：只有 connected / error 单独区分，其余都算"连接中"
 _UI_STATE_BY_STATUS = {
-    Status.connected: UI_STATE_CONNECTED,
-    Status.error: UI_STATE_ERROR,
+    Status.connected: UiState.Connected,
+    Status.error: UiState.Error,
 }
 
 logger = logging.getLogger("vex.hub")
@@ -99,16 +92,17 @@ PRI_SCRIPT = 20 #脚本下发的命令/调参
 # ---------- Response 确认（下行帧 → 固件回执）----------
 # 固件对需要确认的下行帧回 CmdPost.Response：OK / 需补发 / 明确拒绝。
 # 上位机按 cmd 键维护待确认表：响应到达即结算，超时则原帧重发。
-# 超时口径：响应延迟 ≤1 拍（10ms，rx 入队→下一 tx_tick 发出），动作命令/订阅/
-# 调参取 100ms（10 倍余量）。
+# 超时口径：固件 rx_task 收齐一帧即直接回 Response（不经 tx_tick、不等下一拍），
+# 动作命令/订阅/调参给 100ms，作为链路丢包与重发的保守余量。
 # 目录请求为什么给到 1s——两件事要分清，原注释把它们混成了一句：
 #   ① 发目录分批是**被迫**的：固件 handle_command 里不直接发（一次性几百帧会阻塞
 #      串口 read），只置"还剩几批"的倒计时，由 tx_tick 每拍发 DIR_BATCH=8 项
 #      （命令目录 CMD_DIR_BATCH=4）。目录数据本来就在固件数组里，没有"去取"的延迟。
-#   ② 回 OK 排在末批是**选择**：回 OK 就几个字节，收到时立刻入队完全不阻塞。固件
-#      注释写的是"末批发完=目录传完"——**OK 的语义是"目录传完了"，不是"收到了"**。
-#      上位机因此能拿 OK 当"目录齐了"的信号；若改成收到即回，OK 就退化成纯链路确认，
-#      burst 半路断了（固件复位 / 串口卡死）上位机再也无从察觉。
+#   ② 回 OK 排在末批是**选择**：普通回执已改成收到即回，但"目录传完通知"这一帧
+#      仍由 tx_tick 在末批直接发（几个字节，不阻塞）。固件注释写的是"末批发完=
+#      目录传完"——**OK 的语义是"目录传完了"，不是"收到了"**。上位机因此能拿它
+#      当"目录齐了"的信号；若把这帧也改成收到即回，OK 就退化成纯链路确认，burst
+#      半路断了（固件复位 / 串口卡死）上位机再也无从察觉。
 # 余量的真实口径（原注释按"单个 burst"算，错了）：后端 :541-543 连续发三个目录请求，
 #   而固件 tx_tick 是 if/else if **串行**处理（tunable→monitor→command），所以第三个
 #   请求的 OK 要等三个 burst 之和。极限 255+255+32 项：32+32+8 = 72 拍 ≈ 720ms，
@@ -127,6 +121,28 @@ class PendingAck:
     """
     deadline: float   # 本次超时时刻（time.monotonic 基准）
     retries: int      # 剩余重发次数（OK/拒绝结算或预算用尽后整条丢弃）
+
+
+def _match_ack(
+    inner: dict[bytes, PendingAck], echo: bytes
+) -> tuple[bytes, PendingAck] | None:
+    """回显 → (原 payload, 该帧的 PendingAck)；没匹配上返回 None。
+
+    精确匹配优先。固件会把原话 payload 截到 RESP_ECHO_MAX(64B) 再回显，此时
+    echo 只是原话的前缀，按前缀找唯一那条。清除和重发都必须用返回的**原 payload**：
+    拿截断的 echo 去 build_frame 会发出少了尾部参数的残缺帧。
+    空回显是「传完通知」，不做前缀匹配（否则会命中全部），交由调用方整组清除。
+    前缀命中多条说明无法判定，返回 None 让调用方按「无待确认帧」处理。
+    """
+    entry = inner.get(echo)
+    if entry is not None:
+        return (echo, entry)
+    if not echo:
+        return None
+    hit = [k for k in inner if k.startswith(echo)]
+    if len(hit) == 1:
+        return (hit[0], inner[hit[0]])
+    return None
 
 
 # ---------- 曲线配置建议（脚本 → 上位机）----------
@@ -350,7 +366,7 @@ class Hub:
 
         # ---------- Response 待确认表 ----------
         # 命令字 → (原 payload → PendingAck)。_send_tracked 入队即登记，_on_frame
-        # 收到 Response 结算（先命中外层命令字，再按回显 payload 精确匹配内层），
+        # 收到 Response 结算（先命中外层命令字，再按回显 payload 匹配内层，见 _match_ack），
         # _sweep_acks（_tx_loop 里每轮扫）超时重发。断线期间不烧重试预算。
         # 写方有两个线程（rx 结算 / tx 扫描重发），照 _sub_lock 的先例加锁；
         # 临界区只碰表，不做任何 I/O（重发的入队在锁外）。
@@ -711,7 +727,7 @@ otify）'''
         self.status_msg = message
         logger.info("串口状态 %s: %s", state.value, message)
         # JSON 出口才转成字符串——前端按 state 的字符串值决定指示灯
-        self._broadcast_bytes(build_ui_status(_UI_STATE_BY_STATUS.get(state, UI_STATE_CONNECTING)))
+        self._broadcast_bytes(build_ui_status(_UI_STATE_BY_STATUS.get(state, UiState.Connecting)))
         # 连上（含重连）时丢掉旧的展开基准：断连期间下位机时钟与旧基准已不连续
         if state is Status.connected:
             self._stamp_raw = -1
@@ -758,7 +774,7 @@ otify）'''
         p = payload
 
         if cmd in (CmdPost.TunableDirectory, CmdPost.MonitorDirectory):
-            # [index][type][tag][名长][名][单位长][单位][值]（布局见 protocol._table_frame_len）
+            # [index][type][tag][名长][名][单位长][单位][值]（布局见 FrameParser._table_frame_len）
             if len(p) < 4:
                 return
             index = p[0]
@@ -876,28 +892,8 @@ otify）'''
                     self._record(idx, value, stamp_ms)
                 off += 1 + value_size(type_)
 
-        elif cmd == CmdPost.TunableEcho:
-            # [type][index][value]：type 前缀自带宽度，不查目录。
-            # 下位机把"实际生效值"发回来，用它覆盖目录里的 value——界面显示的
-            # 是车里真实的值，而不是上位机以为自己设的那个（可能被限幅/取整/拒绝）。
-            if len(p) < 2 or value_size(p[0]) == 0:
-                return
-            entry = self.tunable_table.get(p[1])
-            if entry is not None:
-                entry.value = decode_value(p, 2, p[0])
-            # 回显即 Set_Tunable 成功路径的确认：按回显 index 清掉对应 payload 那条
-            # （失败路径固件补拒绝 Response，见下面的 Response 分支）
-            with self._ack_lock:
-                inner = self._pending_acks.get(CmdGet.SetTunable)
-                if inner is not None:
-                    for payload in list(inner):
-                        if payload and payload[0] == p[1]:
-                            del inner[payload]
-                            break
-                    if not inner:
-                        del self._pending_acks[CmdGet.SetTunable]
         elif cmd == CmdPost.Response:
-            # 通用响应帧：[payloadlen][原话cmd][原话payload][status][尾字节]
+            # 通用响应帧：[L][原话cmd][status][附加段][原话payload]
             self._handle_response(p)
         # Pong：时间戳在 TransportBridge 里已更新，这里无事
 
@@ -910,8 +906,10 @@ otify）'''
     def enqueue(self, frame: bytes, priority: int = PRI_UI) -> bool:
         """所有下行帧的唯一入口（上位机透传、脚本命令、订阅、停车都走这里）。
 
-        统一入队的意义：串口只能被一个线程写，多个来源的帧在这里串行化，
-        不会出现两个来源同时 write 导致撕帧。
+        统一入队的主职责是排序与结算联动：PRI_STOP < PRI_UI < PRI_SCRIPT，停车永远
+        抢先；enqueue 返回 False 时 _send_tracked 不登记待确认，避免重发送不出的帧。
+        顺带保证串口只有一个写线程（vex-tx），多来源不会同时 write 撕帧——CPython 是
+        抢占式线程，这与 V5 固件"协作式不抢占、两写者各用独立缓冲"不是一回事，别照搬。
 
         链路未连接时，动作命令（0x80~0x9F）直接丢弃、不入队——积压到重连后
         再发，可能发给刚重启的另一台车、或索引含义已变的固件。返回 False
@@ -1007,8 +1005,9 @@ otify）'''
           L>2/其余拒绝 → 按回显 payload 只清对应那条（同命令字多帧互不牵连）；
                       L=2 的零参命令 OK/BUSY 等则匹配 (cmd, 空 payload) 那条
 
-        匹配规则：先命中外层命令字，再用回显 payload 精确匹配内层。回显 payload
-        就是原帧 payload（固件原样回显），所以同命令字并发的多帧各清各的。
+        匹配规则：先命中外层命令字，再由 _match_ack 用回显 payload 匹配内层。
+        回显通常就是完整原 payload；固件把它截到 64B 时只是前缀，按唯一前缀结算。
+        清除与重发一律用匹配到的完整原 payload，同命令字并发的多帧各清各的。
         非 OK 且前端看不出来的结局，另推 E1 结论帧弹提示：
           giveup = 补发预算耗尽 / 超时放弃 / 响应帧 L 与实际长度不符——命令状态不明。
         拒绝与"正在补发"不在这里推：Response 帧本身随串口字节透传给前端，
@@ -1039,23 +1038,41 @@ otify）'''
             else:
                 _, echo, status, reason = decoded
                 inner = self._pending_acks.get(echo_cmd)
-                entry = inner.get(echo) if inner is not None else None
+                # key 是匹配到的完整原 payload；echo 可能被固件截断，只用于标签/判空
+                matched = _match_ack(inner, echo) if inner is not None else None
+                key = matched[0] if matched is not None else echo
+                entry = matched[1] if matched is not None else None
                 label = self._cmd_label(echo_cmd, echo)
-                # status → 一句人话：内定 err 查中文表，串模式给原文
-                if (status & RESP_OK_FAMILY_MASK) == 0:
-                    reason_text = "OK"
-                elif status & RESP_MODE_MASK:
-                    err = status & RESP_PAYLOAD_MASK
-                    name = _RESP_ERR_NAMES_ZH.get(status)
-                    reason_text = f"{name}(内定err#{err})" if name else f"未知内定err#{err}"
-                else:
-                    reason_text = reason.decode("utf-8", errors="replace") or "(空)"
-                if (status & RESP_OK_FAMILY_MASK) == 0:
+                # status → 一句人话，一次 match 分完：低5位只在 bit5=0 时才是 err 号；
+                # bit5=1 时是 info 长度-1，按大类给结论，info 由业务层按 cmd 消费
+                err = get_low(status, 5)
+                match status:
+                    case _ if get_low(status, 7) == 0:  # 0x00 / 0x80
+                        reason_text = "OK"
+                    case RespStatus.retry:
+                        reason_text = f"通用重试(内定err#{err})"
+                    case RespStatus.xor_error:
+                        reason_text = f"校验失败(内定err#{err})"
+                    case RespStatus.reject:
+                        reason_text = f"通用拒绝(内定err#{err})"
+                    case RespStatus.index_error:
+                        reason_text = f"下标超表(内定err#{err})"
+                    case RespStatus.busy:
+                        reason_text = f"忙(内定err#{err})"
+                    case RespStatus.cmd_unknown:
+                        reason_text = f"命令字未注册(内定err#{err})"
+                    case _ if get_bit(status, 6) and not get_bit(status, 5):
+                        reason_text = f"未知内定err#{err}"
+                    case _ if get_bit(status, 6):
+                        reason_text = "拒绝·带附加信息" if get_bit(status, 7) else "需补发·带附加信息"
+                    case _:  # 串类：低6位是串长
+                        reason_text = reason.decode("utf-8", errors="replace") or "(空)"
+                if get_low(status, 7) == 0:
                     if inner is not None:
                         if echo:
-                            inner.pop(echo, None)  # 有回显：只结算这一条
+                            inner.pop(key, None)  # 有回显：只结算这一条
                         else:
-                            inner.clear()          # 无回显：对该 cmd 全部生效（传完通知）
+                            inner.clear()         # 无回显：对该 cmd 全部生效（传完通知）
                         if not inner:
                             del self._pending_acks[echo_cmd]
                     self.ack_ok += 1
@@ -1065,14 +1082,15 @@ otify）'''
                         f"命令 0x{echo_cmd:02X}（{label}）回执 OK（无待确认帧，仅记录）"
                     )
                     resend = None
-                    # 整表请求收到即回：0x80 的 info 是 1B 表项数，登记为 expected
-                    if status == RESP_OK_INFO and reason:
+                    # 0x80 是通用容器、不限于目录：只有目录请求才把 info 当表项数登记
+                    if (status == RespStatus.ok_info and reason
+                            and echo_cmd in self._TABLE_REQUEST_BUILDERS):
                         self._table_expected_count[echo_cmd] = reason[0]
                     # 末批传完通知：0x00 且无回显，触发完整性对照
-                    if (status == RESP_OK and not echo
+                    if (status == RespStatus.ok and not echo
                             and echo_cmd in self._TABLE_REQUEST_BUILDERS):
                         table_check = echo_cmd
-                elif not echo and (status & RESP_CLASS_MASK) and (status & RESP_PAYLOAD_MASK) == RespErrReject.UnknownCmd:
+                elif not echo and status == RespStatus.cmd_unknown:
                     # 查无此命令：否认整个命令字（不是某一条），整组摘掉，不做 payload 匹配
                     dropped = self._pending_acks.pop(echo_cmd, None)
                     if echo_cmd == CmdGet.Subscribe and len(echo) >= 2:
@@ -1083,11 +1101,11 @@ otify）'''
                         + (f"（摘除 {n} 条待确认）" if n else "")
                     )
                     resend = None
-                elif status & RESP_CLASS_MASK:  # 其余明确拒绝：只清回显 payload 那条
+                elif get_bit(status, 7):  # 其余明确拒绝：只清回显 payload 那条
                     if echo_cmd == CmdGet.Subscribe and len(echo) >= 2:
                         self._settle_subscribe(echo[0], None)
                     if inner is not None:
-                        inner.pop(echo, None)
+                        inner.pop(key, None)
                         if not inner:
                             del self._pending_acks[echo_cmd]
                     self.ack_reject += 1
@@ -1101,7 +1119,7 @@ otify）'''
                 elif entry.retries <= 0:  # 预算耗尽
                     if echo_cmd == CmdGet.Subscribe and len(echo) >= 2:
                         self._settle_subscribe(echo[0], None)
-                    inner.pop(echo, None)
+                    inner.pop(key, None)
                     if not inner:
                         del self._pending_acks[echo_cmd]
                     self.ack_timeout += 1
@@ -1109,7 +1127,9 @@ otify）'''
                     need_alert = True
                     resend = None
                 else:  # 需补发：按固件回执里的池空余量规划重发（info 可选，没有就按原逻辑）
-                    free = reason[0] if reason else None
+                    # 有 info 段的 1B 池空余只对目录请求有意义；别的 cmd 复用该 status 时不按空余调度
+                    free = (reason[0] if reason and echo_cmd in self._TABLE_REQUEST_BUILDERS
+                            else None)
                     need = echo[0] if echo_cmd in self._TABLE_REQUEST_BUILDERS and echo else 0
                     entry.deadline = time.monotonic() + _ack_timeout_s(echo_cmd)
                     if free is not None and free < need:
@@ -1127,7 +1147,8 @@ otify）'''
                             f"命令 0x{echo_cmd:02X} 需补发（{reason_text}），"
                             f"立即重发（剩余 {entry.retries} 次）"
                         )
-                        resend = (build_frame(echo_cmd, echo), self._ack_priority(echo_cmd))
+                        # 重发必须用完整原 payload：echo 是截断前缀，拿它组帧会缺尾部参数
+                        resend = (build_frame(echo_cmd, key), self._ack_priority(echo_cmd))
         if log is not None:
             if resend is None:
                 logger.warning(log)  # 解析失败/拒绝/预算耗尽：都该被看见
@@ -1240,7 +1261,7 @@ otify）'''
         await ws.accept()
         with self._ws_lock:
             self._ws_clients.add(ws)
-        await ws.send_bytes(build_ui_status(_UI_STATE_BY_STATUS.get(self.status, UI_STATE_CONNECTING)))
+        await ws.send_bytes(build_ui_status(_UI_STATE_BY_STATUS.get(self.status, UiState.Connecting)))
         try:
             while True:
                 msg = await ws.receive()
@@ -1875,8 +1896,8 @@ otify）'''
         """写一个调参项（脚本用）：类型从目录查、值按 8B 定长组帧、脚本优先级入队。
 
         index_or_name: 调参项 index(int) 或中文名(str)
-        value        : 要写入的值，最终以下位机回显(TunableEcho 帧)为准覆盖显示值
-        返回: 无（成功即不抛异常；真实生效值以 Tunable_Echo 为准）
+        value        : 要写入的值
+        返回: 无（成功即不抛异常；确认走通用 Response，生效值由目录重查）
         抛错: abort 中抛 RuntimeError；名字不存在抛 KeyError；值类型不符抛 ValueError
         """
         self.check_abort()

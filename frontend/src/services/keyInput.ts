@@ -1,11 +1,13 @@
 /**
  * 按键输入服务（全局单例）：把键盘 / 鼠标 / 触屏输入映射成固件事件帧。
  *
- * 按键表项走 A5 05 <index> <state> XOR（state 1=按下 0=抬起）；
+ * 按键表项走 A5 06 <index> <state> XOR（state 1=按下 0=抬起）；
  * 命令项（命令字 0x80~0x9F）走既有目录命令通道，单击单发、没有按住语义。
  * 安全约定：
- * - 按住期间每 100ms 重发一次 state=1，固件按边沿识别，重发不会重复触发动作；
- * - 窗口失焦、页面隐藏、链路断开时立即补发 state=0，不依赖最后一次 keyup。
+ * - 只在边沿变化时发一帧，按住不重复；无回执的补发由 sendKeyEvent 负责
+ *   （WebSerial 直连 100ms 超时补发；backend 模式由后端待确认表负责）；
+ * - 窗口失焦、页面隐藏时立即补发 state=0；断线只清本地按住，不再发帧
+ *   （发不出去，固件掉线会强制释放）。
  *
  * 同一个 index 可能被多个来源同时按住：held 按来源分组，
  * 只有最后一个来源松开才发 state=0，避免松开鼠标把键盘按住的那份一起释放。
@@ -14,7 +16,6 @@ import { reactive, ref, watch } from 'vue'
 import { loadPrefs, savePrefs, type KeyBinding } from '@/services/persist'
 import { connState, sendCommand, sendKeyEvent } from '@/stores/globle'
 
-const RESEND_MS = 100
 /** 动作命令字段起点：index ≥ 0x80 视为命令项，走命令通道而不是按键事件帧 */
 const CMD_INDEX_MIN = 0x80
 
@@ -47,7 +48,6 @@ class KeyInput {
 
   /** index → 当前按住它的来源集合（'kbd:<code>' / 'ptr:<pointerId>'） */
   private readonly held = new Map<number, Set<string>>()
-  private resendTimer: number | null = null
 
   constructor() {
     const prefs = loadPrefs()
@@ -59,25 +59,17 @@ class KeyInput {
     window.addEventListener('blur', this.clearHeld)
     window.addEventListener('pagehide', this.clearHeld)
     document.addEventListener('visibilitychange', this.onVisibility)
-    // 链路断开时固件可能仍认为按键按着：立即补发 0，避免重连后残留
+    // 断线时发不出帧：只清本地按住，重连后不会残留"已按下"的判断；固件侧靠掉线强制释放
     watch(connState, (state) => {
-      if (state !== 'connected') this.clearHeld()
+      if (state !== 'connected') this.dropHeld()
     })
-  }
-
-  getHeld(): number[] {
-    return [...this.held.keys()]
   }
 
   setKeyboardEnabled(on: boolean): void {
     if (this.keyboardEnabled.value === on) return
     this.keyboardEnabled.value = on
     savePrefs({ keyInputEnabled: on })
-    if (on) {
-      if (this.held.size > 0) this.startTimer()
-    } else {
-      this.releaseKeyboardHolds()
-    }
+    if (!on) this.releaseKeyboardHolds()
   }
 
   /** 关掉键盘开关时只释放键盘来源；仍按住的鼠标/触屏来源保持不动 */
@@ -119,17 +111,16 @@ class KeyInput {
     this.persist()
   }
 
-  /** 清空全部键盘绑定：先释放所有按住的键，再停重发表 */
+  /** 清空全部键盘绑定：先释放所有按住的键 */
   clearAll(): void {
     this.clearHeld()
-    this.stopTimer()
     for (const k of Object.keys(this.bindings)) delete this.bindings[Number(k)]
     this.persist()
   }
 
   /** 某个来源按下 index；同一来源重复按下不重复发帧 */
   press(index: number, source: string): void {
-    // 命令项：单击单发，不进 held，不参与重发/按住
+    // 命令项：单击单发，不进 held，不参与按住
     if (index >= CMD_INDEX_MIN) {
       void sendCommand(index, [])
       return
@@ -142,7 +133,6 @@ class KeyInput {
     if (sources.has(source)) return
     const first = sources.size === 0
     sources.add(source)
-    this.startTimer()
     if (first) void sendKeyEvent(index, 1)
   }
 
@@ -155,7 +145,6 @@ class KeyInput {
     if (sources.size > 0) return
     this.held.delete(index)
     void sendKeyEvent(index, 0)
-    if (this.held.size === 0) this.stopTimer()
   }
 
   private persist(): void {
@@ -171,26 +160,16 @@ class KeyInput {
     return null
   }
 
-  private startTimer(): void {
-    if (this.resendTimer !== null) return
-    this.resendTimer = window.setInterval(() => {
-      for (const index of this.held.keys()) void sendKeyEvent(index, 1)
-    }, RESEND_MS)
-  }
-
-  private stopTimer(): void {
-    if (this.resendTimer !== null) {
-      clearInterval(this.resendTimer)
-      this.resendTimer = null
-    }
-  }
-
-  /** 对 held 全部补发抬起并清空（失焦/隐藏/断线共用） */
+  /** 对 held 全部补发抬起并清空（失焦/隐藏共用） */
   private clearHeld = (): void => {
     if (this.held.size === 0) return
     for (const index of this.held.keys()) void sendKeyEvent(index, 0)
     this.held.clear()
-    this.stopTimer()
+  }
+
+  /** 断线：只清本地按住，不再发帧（发不出去；固件掉线会强制释放） */
+  private dropHeld = (): void => {
+    this.held.clear()
   }
 
   private onVisibility = (): void => {

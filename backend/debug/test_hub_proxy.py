@@ -117,9 +117,9 @@ def feed_monitor_value(hub: Hub, items: list[tuple[int, float]], t_ms: int) -> N
 
 
 def feed_echo(hub: Hub, type_: int, index: int, value: float) -> None:
-    """经 _on_frame 喂一条调参回显帧：[type][index][value]。"""
-    payload = bytes([type_, index]) + struct.pack("<f", value)
-    hub._on_frame(CmdPost.TunableEcho, payload)
+    """经 _on_frame 喂一条 SetTunable 的 OK Response（原话 payload 精确回显）。"""
+    payload = set_tunable(index, type_, value)[2:-1]
+    feed_response(hub, CmdGet.SetTunable, payload, 0x00)
 
 
 def feed_response(hub: Hub, echo_cmd: int, echo_payload: bytes = b"",
@@ -371,13 +371,12 @@ def main() -> None:
     hub.set_tunable_value("kp", 1.5)
     print("[ok] set_tunable 类型校验 + resolve_tunable 数字字符串")
 
-    # --- 4.3 调参回显 [type][index][value]：type 前缀自带宽度，覆盖目录值 ---
+    # --- 4.3 SetTunable 统一走 Response：OK 回执结算 ACK，不覆盖目录值 ---
     feed_table(hub, make_table_frame(CmdPost.TunableDirectory, 7, "kp", "", 1.0))
     assert hub.tunable_table[7].value == 1.0
     feed_echo(hub, ValueType.Float, 7, 3.5)
-    assert hub.tunable_table[7].value == 3.5, "回显应覆盖成真实生效值"
-    feed_echo(hub, ValueType.Float, 99, 1.0)  # 目录里没有的 index：静默丢弃
-    print("[ok] 调参回显 type 前缀 + 未知 index 丢弃")
+    assert hub.tunable_table[7].value == 1.0, "OK 回执不覆盖目录值（生效值靠目录重查）"
+    print("[ok] SetTunable OK 回执不覆盖目录值")
 
     # --- 4.4 calc 白名单：常量只收数值，字符串/布尔/None 明确拒绝 ---
     hub.monitor_table[0] = mon_entry(0, "x")
@@ -676,11 +675,11 @@ def main() -> None:
     hub.bridge._active = "serial"
     print("[ok] 断线期间顺延不计费")
 
-    # 6.5 TunableEcho 兼作 Set_Tunable 确认（成功路径不重复回 Response）
+    # 6.5 Set_Tunable 的 OK Response 结算 ACK（原话 payload 精确回显）
     hub._send_tracked(set_tunable(7, ValueType.Float, 1.5), PRI_SCRIPT)
     drain_tx(hub)
     feed_echo(hub, ValueType.Float, 7, 1.5)
-    assert CmdGet.SetTunable not in hub._pending_acks, "回显即确认"
+    assert CmdGet.SetTunable not in hub._pending_acks, "OK 回执即确认"
 
     # 6.6 无待确认帧的响应照常解析（L 自带长度，不再"长度不可知"）；只有 L 不符的坏帧记 unexpected
     ok_before, unexpected_before = hub.ack_ok, hub.ack_unexpected
@@ -846,7 +845,7 @@ def main() -> None:
     hub._sweep_acks()
     assert drain_tx(hub) == [f1, f3], "剩下的两条各自按自己的 payload 重发"
 
-    # 6.10b TunableEcho 只按回显 index 清对应那条
+    # 6.10b OK Response 精确回显，只结算对应 payload 那条
     hub._pending_acks.clear()
     drain_tx(hub)
     hub._send_tracked(set_tunable(2, ValueType.Float, 1.0), PRI_SCRIPT)
@@ -855,7 +854,7 @@ def main() -> None:
     feed_echo(hub, ValueType.Float, 2, 1.0)
     assert set(hub._pending_acks[CmdGet.SetTunable]) == {
         set_tunable(3, ValueType.Float, 1.0)[2:-1]
-    }, "idx=2 的回显只清 idx=2 那条"
+    }, "idx=2 的 OK 回执只清 idx=2 那条"
 
     # 6.11 L=2 且 0xC3 → 查无此命令：整个命令字下全部待确认一次摘掉
     hub._pending_acks.clear()

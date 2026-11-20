@@ -29,65 +29,49 @@ from collections.abc import Callable
 
 from app.config import CONFIG
 from app.protocol import (
-    CMD_TAG_ARGC_SHIFT,
-    CMD_TAG_RANGE,
     CmdGet,
     CmdPost,
     CmdSpec,
-    MONITOR_TAG_FAST,
-    MONITOR_TAG_GETTER,
-    MONITOR_TAG_SUB,
-    RESP_OK,
-    RESP_OK_INFO,
-    RESP_MODE_MASK,
-    RespErrReject,
+    get_bit,
+    RespStatus,
     ValueType,
     build_frame,
     decode_value,
     encode_value,
+    respond_info_len,
     value_size,
 )
 
 logger = logging.getLogger("vex.mock")
 
 
-def build_response(echo_cmd: int, echo_payload: bytes = b"", status: int = RESP_OK, info: bytes = b"") -> bytes:
-    """组一帧 Response（假固件/测试用；真机由固件 send_responses 直接拼帧）。
+def build_response(echo_cmd: int, echo_payload: bytes = b"", status: int = RespStatus.ok, info: bytes = b"") -> bytes:
+    """组一帧 Response（假固件/测试用；真机由固件 send_response 直接拼帧）。
 
-    帧 [L][原话cmd][status][附加段][原话payload]：0x00 无附加段；
-    0x80（OK+info）/ 内定err类 = [len][data]（len=0 即不带）；串类 = 裸串，低 6 位就是串长。
+    帧 [L][原话cmd][status][附加段][原话payload]：附加段长度由 status 决定。
+    0x80 自带 [len][data] 变长；内定err·bit5=1 定长；串类裸串、低 6 位改成串长。
     """
-    if status == RESP_OK:
-        body = bytes([echo_cmd & 0xFF, RESP_OK])
-    elif status == RESP_OK_INFO or (status & RESP_MODE_MASK):
-        body = bytes([echo_cmd & 0xFF, status & 0xFF, len(info)]) + info
+    if status == RespStatus.ok:
+        body = bytes([echo_cmd & 0xFF, RespStatus.ok])
+    elif status == RespStatus.ok_info:
+        data = info[:0x3F]
+        body = bytes([echo_cmd & 0xFF, status, len(data)]) + data
+    elif get_bit(status, 6):
+        n = respond_info_len(status)
+        body = bytes([echo_cmd & 0xFF, status & 0xFF]) + info[:n].ljust(n, b"\x00")
     else:
-        info = info[:0x3F]
-        body = bytes([echo_cmd & 0xFF, (status & 0xC0) | len(info)]) + info
+        info = info[:0b00111111]
+        body = bytes([echo_cmd & 0xFF, (status & 0b11000000) | len(info)]) + info
     body += echo_payload
     return build_frame(CmdPost.Response, bytes([len(body)]) + body)
 
-# 监控项语义种类（tag & MONITOR_TAG_KIND_MASK，与 my_main.h 的 MENU_TAG_KIND_* 一致；
+# 监控项语义种类（tag 低 3 位，与 my_main.h 的语义种类编号一致；
 # protocol.py 未导出枚举，这里按位值用）
 _KIND_POS_X = 1
 _KIND_POS_Y = 2
 _KIND_YAW = 3
 
-_TAG_SUB = MONITOR_TAG_SUB
-_TAG_FAST = MONITOR_TAG_FAST
-_TAG_GETTER = MONITOR_TAG_GETTER
 _VT = ValueType
-
-# 拒绝/补发类 status 字节 = 类别位 | err号。注意 protocol.py 的 RespErrReject /
-# RespErrRetry 成员值是 err 号而不是完整 status 字节——直接拿成员值当
-# status 用会编出 0x03 这种"需补发+串模式"的错字节（本 mock 第一版就踩了）
-_RESP_UNKNOWN_CMD = 0xC0 | int(RespErrReject.UnknownCmd)
-_RESP_INDEX_RANGE = 0xC0 | int(RespErrReject.IndexRange)
-_RESP_BUSY = 0xC0 | int(RespErrReject.Busy)
-
-# 按键事件（下行，前端→主控）：[index][state]，无回执。protocol.py 只透传这条命令、
-# 未列枚举，这里按原值处理
-_CMD_KEY_EVENT = 0x05
 
 # ---- 模拟的四张表（结构照实车：tag 位域/类型/单位都按协议给） ----
 # 表项用 dict 而不是 dataclass：mock 只负责按协议造字节，不参与 Hub 的目录缓存
@@ -104,28 +88,28 @@ _MOCK_TUNABLES = [
 ]
 
 _MOCK_MONITORS = [
-    {"index": 0, "type": _VT.Float, "tag": _TAG_SUB | _TAG_FAST | _KIND_POS_X, "name": "位姿X", "unit": "m"},
-    {"index": 1, "type": _VT.Float, "tag": _TAG_SUB | _TAG_FAST | _KIND_POS_Y, "name": "位姿Y", "unit": "m"},
-    {"index": 2, "type": _VT.Float, "tag": _TAG_SUB | _TAG_FAST | _KIND_YAW, "name": "航向角", "unit": "deg"},
-    {"index": 3, "type": _VT.Float, "tag": _TAG_SUB | _TAG_FAST, "name": "左0转速", "unit": "rpm"},
-    {"index": 4, "type": _VT.Float, "tag": _TAG_SUB | _TAG_FAST, "name": "左1转速", "unit": "rpm"},
-    {"index": 5, "type": _VT.Float, "tag": _TAG_SUB | _TAG_FAST, "name": "左2转速", "unit": "rpm"},
-    {"index": 6, "type": _VT.Float, "tag": _TAG_SUB | _TAG_FAST, "name": "右0转速", "unit": "rpm"},
-    {"index": 7, "type": _VT.Float, "tag": _TAG_SUB | _TAG_FAST, "name": "右1转速", "unit": "rpm"},
-    {"index": 8, "type": _VT.Float, "tag": _TAG_SUB | _TAG_FAST, "name": "右2转速", "unit": "rpm"},
-    {"index": 9, "type": _VT.Float, "tag": _TAG_SUB | _TAG_FAST | _TAG_GETTER, "name": "左0电压", "unit": "V"},
-    {"index": 10, "type": _VT.Float, "tag": _TAG_SUB | _TAG_FAST | _TAG_GETTER, "name": "右0电压", "unit": "V"},
-    {"index": 11, "type": _VT.Float, "tag": _TAG_SUB | _TAG_FAST, "name": "电池电压", "unit": "V"},
-    {"index": 12, "type": _VT.Float, "tag": _TAG_SUB, "name": "CPU占用", "unit": "%"},  # 低速（80ms 轮转）
-    {"index": 13, "type": _VT.Int16, "tag": _TAG_SUB, "name": "错误码", "unit": ""},  # 低速
+    {"index": 0, "type": _VT.Float, "tag": 0b10000000 | 0b01000000 | _KIND_POS_X, "name": "位姿X", "unit": "m"},
+    {"index": 1, "type": _VT.Float, "tag": 0b10000000 | 0b01000000 | _KIND_POS_Y, "name": "位姿Y", "unit": "m"},
+    {"index": 2, "type": _VT.Float, "tag": 0b10000000 | 0b01000000 | _KIND_YAW, "name": "航向角", "unit": "deg"},
+    {"index": 3, "type": _VT.Float, "tag": 0b10000000 | 0b01000000, "name": "左0转速", "unit": "rpm"},
+    {"index": 4, "type": _VT.Float, "tag": 0b10000000 | 0b01000000, "name": "左1转速", "unit": "rpm"},
+    {"index": 5, "type": _VT.Float, "tag": 0b10000000 | 0b01000000, "name": "左2转速", "unit": "rpm"},
+    {"index": 6, "type": _VT.Float, "tag": 0b10000000 | 0b01000000, "name": "右0转速", "unit": "rpm"},
+    {"index": 7, "type": _VT.Float, "tag": 0b10000000 | 0b01000000, "name": "右1转速", "unit": "rpm"},
+    {"index": 8, "type": _VT.Float, "tag": 0b10000000 | 0b01000000, "name": "右2转速", "unit": "rpm"},
+    {"index": 9, "type": _VT.Float, "tag": 0b10000000 | 0b01000000 | 0b00100000, "name": "左0电压", "unit": "V"},
+    {"index": 10, "type": _VT.Float, "tag": 0b10000000 | 0b01000000 | 0b00100000, "name": "右0电压", "unit": "V"},
+    {"index": 11, "type": _VT.Float, "tag": 0b10000000 | 0b01000000, "name": "电池电压", "unit": "V"},
+    {"index": 12, "type": _VT.Float, "tag": 0b10000000, "name": "CPU占用", "unit": "%"},  # 低速（80ms 轮转）
+    {"index": 13, "type": _VT.Int16, "tag": 0b10000000, "name": "错误码", "unit": ""},  # 低速
     # 新增：V5 主控电池电量（与真机 monitor_menu_item 同名同义；低速推送）
-    {"index": 14, "type": _VT.Float, "tag": _TAG_SUB | _TAG_GETTER, "name": "电池电量", "unit": "%"},
+    {"index": 14, "type": _VT.Float, "tag": 0b10000000 | 0b00100000, "name": "电池电量", "unit": "%"},
 ]
 
 _MOCK_COMMANDS = [
     {
         "index": 0x80,
-        "tag": CMD_TAG_RANGE | (2 << CMD_TAG_ARGC_SHIFT) | int(CmdSpec.Normal),
+        "tag": 0b10000000 | (2 << 4) | int(CmdSpec.Normal),
         "name": "设置电机电压",
         "fields": [
             {"type": _VT.UInt8, "name": "编号", "min": 0, "max": 7},
@@ -134,7 +118,7 @@ _MOCK_COMMANDS = [
     },
     {
         "index": 0x81,
-        "tag": CMD_TAG_RANGE | (2 << CMD_TAG_ARGC_SHIFT) | int(CmdSpec.Normal),
+        "tag": 0b10000000 | (2 << 4) | int(CmdSpec.Normal),
         "name": "设置转速",
         "fields": [
             {"type": _VT.UInt8, "name": "编号", "min": 0, "max": 7},
@@ -143,20 +127,20 @@ _MOCK_COMMANDS = [
     },
     {
         "index": 0x82,
-        "tag": CMD_TAG_RANGE | (1 << CMD_TAG_ARGC_SHIFT) | int(CmdSpec.Normal),
+        "tag": 0b10000000 | (1 << 4) | int(CmdSpec.Normal),
         "name": "直行",
         "fields": [{"type": _VT.Float, "name": "距离", "min": -3.0, "max": 3.0}],
     },
     {
         # 永远 BUSY 拒绝：演示"命令被拒"toast 与 status 位域的人话转换
         "index": 0x83,
-        "tag": CMD_TAG_RANGE | (1 << CMD_TAG_ARGC_SHIFT) | int(CmdSpec.Normal),
+        "tag": 0b10000000 | (1 << 4) | int(CmdSpec.Normal),
         "name": "原地转向",
         "fields": [{"type": _VT.Float, "name": "角度", "min": -180.0, "max": 180.0}],
     },
     {
         "index": 0x84,
-        "tag": (0 << CMD_TAG_ARGC_SHIFT) | int(CmdSpec.Stop),
+        "tag": (0 << 4) | int(CmdSpec.Stop),
         "name": "停车",
         "fields": [],
     },
@@ -199,7 +183,6 @@ class _MockV5Core:
     MON_PACK_MAX = 16  # 固件 MON_PACK_MAX
     SLOW_PHASES = 8  # 固件 SLOW_PHASES
     LINK_PATROL_S = 0.3  # 固件 LINK_PATROL_TICKS=30 拍：300ms 无 Ping 停推
-    ECHO_PER_TICK = 1
     RESP_PER_TICK = 2
 
     def __init__(self, emit: Callable[[bytes], None]) -> None:
@@ -223,9 +206,8 @@ class _MockV5Core:
             "key": {"q": [], "pending": False, "cmd": 0, "echo": b"", "total": 0},
         }
 
-        # 待发帧队列（Pong 最优先，回显次之，Response 兜底）
+        # 待发帧队列（Pong 最优先，Response 兜底）
         self.pong_q: list[bytes] = []
-        self.echo_q: list[bytes] = []
         self.resp_q: list[bytes] = []
 
         # 链路巡视（本类自带的 Ping 监督；父类心跳线程的 Pong 超时是第二见证）
@@ -276,7 +258,7 @@ class _MockV5Core:
         if cmd == CmdGet.SetTunable:
             self._on_set_tunable(cmd, p)
             return
-        if cmd == _CMD_KEY_EVENT:
+        if cmd == CmdGet.KeyEvent:
             # 按键事件 [index][state]：离散输入，主控不回执（真机也不回）。
             # 不拦会把未登记命令字当 UnknownCmd 回出去，刷满前端日志
             return
@@ -284,13 +266,13 @@ class _MockV5Core:
             self._on_action(cmd, p)
             return
         # 其余命令字：未注册
-        self.resp_q.append(build_response(cmd, p, _RESP_UNKNOWN_CMD))
+        self.resp_q.append(build_response(cmd, p, RespStatus.cmd_unknown))
 
     def _on_table_request(self, cmd: int, p: bytes) -> None:
         """目录请求 [len 1B][index...]：len=0 全量；非0=只补发这些下标。
 
-        与固件 req_list_ok/req_register 同规则：超 config.req_list_max 或下标越界
-        → 整帧拒绝（回显原话 payload），主机端应改走全量重拉。
+        与固件 request_register 同规则：超 config.req_list_max → reject_info + 上限值；
+        下标越界 → 0xC1 下标超表（回显原话 payload），主机端应改走全量重拉。
         """
         key = (
             "tunable"
@@ -310,8 +292,11 @@ class _MockV5Core:
             total = len(items)
         else:
             idxs = list(p[1 : 1 + n])
-            if n > CONFIG.req_list_max or any(i >= len(items) for i in idxs):  # config.req_list_max
-                self.resp_q.append(build_response(cmd, p, _RESP_INDEX_RANGE))
+            if n > CONFIG.req_list_max:
+                self.resp_q.append(build_response(cmd, p, RespStatus.reject_info, bytes([CONFIG.req_list_max])))
+                return
+            if any(i >= len(items) for i in idxs):
+                self.resp_q.append(build_response(cmd, p, RespStatus.index_error))
                 return
             queue = [items[i] for i in idxs]
             total = n
@@ -323,12 +308,12 @@ class _MockV5Core:
         d["total"] = total
         # 收到即回：整表 0x80 + 表项数，局部 0x00；末批另回一帧无回显的传完通知
         if p[0] == 0:
-            self.resp_q.append(build_response(cmd, p, RESP_OK_INFO, bytes([total & 0xFF])))
+            self.resp_q.append(build_response(cmd, p, RespStatus.ok_info, bytes([total & 0xFF])))
         else:
-            self.resp_q.append(build_response(cmd, p, RESP_OK))
+            self.resp_q.append(build_response(cmd, p, RespStatus.ok))
         if not queue:
             d["pending"] = False
-            self.resp_q.append(build_response(cmd, b"", RESP_OK))
+            self.resp_q.append(build_response(cmd, b"", RespStatus.ok))
 
     def _on_subscribe(self, cmd: int, p: bytes) -> None:
         """订阅/退订：只合并上位机负责的 SUB/FAST 两位，保留本机 GETTER/KIND。
@@ -340,34 +325,31 @@ class _MockV5Core:
         idx = p[0]
         it = self.mon[idx] if idx < len(self.mon) else None
         if it is None:
-            self.resp_q.append(build_response(cmd, p, _RESP_INDEX_RANGE))
+            self.resp_q.append(build_response(cmd, p, RespStatus.index_error))
             return
-        it["tag"] = (it.get("tag", 0) & ~(_TAG_SUB | _TAG_FAST)) | (p[1] & (_TAG_SUB | _TAG_FAST))
-        self.resp_q.append(build_response(cmd, p, RESP_OK))
+        it["tag"] = (it.get("tag", 0) & ~(0b10000000 | 0b01000000)) | (p[1] & (0b10000000 | 0b01000000))
+        self.resp_q.append(build_response(cmd, p, RespStatus.ok))
 
     def _on_set_tunable(self, cmd: int, p: bytes) -> None:
-        """调参写入 [index][value 8B 定长]：写成功回 Tunable_Echo（真实生效值）。
-
-        下标超表拒绝（其余情况按表项类型解码）。
-        """
+        """调参写入 [index][value 8B 定长]：成功/失败统一回 Response。"""
         if len(p) < 9:
             return
         idx = p[0]
         it = self.tun[idx] if idx < len(self.tun) else None
         if it is None:
-            self.resp_q.append(build_response(cmd, p, _RESP_INDEX_RANGE))
+            self.resp_q.append(build_response(cmd, p, RespStatus.index_error))
             return
         it["value"] = decode_value(p[1:9], 0, it["type"])
-        self.echo_q.append(self._echo_frame(it))
+        self.resp_q.append(build_response(cmd, p, RespStatus.ok))
 
     def _on_action(self, cmd: int, p: bytes) -> None:
         """动作命令：查表 → 应用 → 回 Response。原地转向永远 BUSY（演示拒绝）。"""
         it = next((c for c in self.cmd if c["index"] == cmd), None)
         if it is None:
-            self.resp_q.append(build_response(cmd, p, _RESP_UNKNOWN_CMD))
+            self.resp_q.append(build_response(cmd, p, RespStatus.cmd_unknown))
             return
         self._apply_action(it, p)
-        status = _RESP_BUSY if it["index"] == 0x83 else RESP_OK
+        status = RespStatus.busy if it["index"] == 0x83 else RespStatus.ok
         self.resp_q.append(build_response(cmd, p, status))
 
     def _apply_action(self, it: dict, p: bytes) -> None:
@@ -416,7 +398,7 @@ class _MockV5Core:
             fb = f["name"].encode("utf-8")
             content += bytes([int(f["type"]), len(fb)])
             content += fb
-        if item["tag"] & CMD_TAG_RANGE:
+        if get_bit(item["tag"], 7):
             for f in item["fields"]:
                 if value_size(f["type"]) == 0:
                     continue
@@ -442,17 +424,6 @@ class _MockV5Core:
             body += encode_value(e["type"], e["value"])
         return build_frame(CmdPost.MonitorValue, bytes([len(body)]) + bytes(body))
 
-    def _echo_frame(self, item: dict) -> bytes:
-        """调参回显：[type][index][value]（type 前缀自带宽度，解帧不查表）。
-
-        值按真实宽度编（encode_value，不是 SetTunable 那种 8B 定长）——
-        解帧方 expect = 2 + value_size(type)，编成 8B 会被当坏校验整帧丢弃。
-        """
-        return build_frame(
-            CmdPost.TunableEcho,
-            bytes([int(item["type"]), item["index"]]) + encode_value(item["type"], item["value"]),
-        )
-
     # ---------- 10ms 拍 ----------
 
     def tick(self) -> None:
@@ -471,13 +442,7 @@ class _MockV5Core:
         if self.pong_q:
             self._emit(self.pong_q.pop(0))
 
-        # ② 调参回显
-        for _ in range(self.ECHO_PER_TICK):
-            if not self.echo_q:
-                break
-            self._emit(self.echo_q.pop(0))
-
-        # ③ 目录 burst：一拍一张表的一批；末批当拍回 OK + 1B 表内总项数
+        # ② 目录 burst：一拍一张表的一批；末批当拍回 OK + 1B 表内总项数
         for key in ("tunable", "monitor", "cmd", "key"):
             d = self.tables[key]
             if not d["q"]:
@@ -494,7 +459,7 @@ class _MockV5Core:
             if not d["q"] and d["pending"]:
                 d["pending"] = False
                 # 传完通知：仅 OK、无回显（对该 cmd 全部生效），触发上位机完整性对照
-                self.resp_q.append(build_response(d["cmd"], b"", RESP_OK))
+                self.resp_q.append(build_response(d["cmd"], b"", RespStatus.ok))
             break  # 一拍一张表
 
         # ④ 监控值：FAST 每拍；SLOW 按 8 相轮转（每项 80ms）
@@ -504,9 +469,9 @@ class _MockV5Core:
             pack = []
             for it in self.mon:
                 tag = it.get("tag", 0)
-                if not (tag & MONITOR_TAG_SUB):
+                if not get_bit(tag, 7):
                     continue
-                if not (tag & MONITOR_TAG_FAST) and self.tick_count % self.SLOW_PHASES != it["index"] % self.SLOW_PHASES:
+                if not get_bit(tag, 6) and self.tick_count % self.SLOW_PHASES != it["index"] % self.SLOW_PHASES:
                     continue
                 pack.append({"index": it["index"], "type": it["type"], "value": self._sim_value(it, now)})
             for i in range(0, len(pack), self.MON_PACK_MAX):

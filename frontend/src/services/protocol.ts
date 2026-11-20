@@ -11,18 +11,22 @@ import { loadPrefs, MAX_PAYLOAD_CAP } from './persist'
 /** 帧头与帧长上限的唯一真源是 prefs；协议层直接读，不缓存任何镜像 */
 /** 主控 → 上位机 */
 export enum CmdPost {
+  /** 四张目录帧集中在 0~3，与下行目录请求同号 */
   TunableDirectory = 0,
   MonitorDirectory = 1,
-  MonitorValue = 2,
-  /** 调参回显：[index][实际生效值]，收到 SetTunable 后下一拍回 */
-  TunableEcho = 3,
   /** 动作命令目录：[命令字][tag][名长][名][参数量][字段描述...]，一条命令一帧 */
-  CMDDirectory = 4,
-  /** 通用响应帧：[payloadlen][原话cmd][原话payload][status][原因串]，对下行命令的回执 */
-  Response = 5,
+  CMDDirectory = 2,
   /** 按键目录：[index][name_len][name]，一项一帧（name_len 1~16） */
-  KeyDirectory = 6,
-  /** 心跳回应：收到 Ping 后下一拍回，无 payload，整帧 A5 FF FF */
+  KeyDirectory = 3,
+  /** 监控值帧：[payloadlen][time 2B]([index][值])×N */
+  MonitorValue = 4,
+  /** 通用响应帧：[L][原话cmd][status][附加段][原话payload]，status 固定在 p[2] */
+  Response = 5,
+  /** 0xe0~0xef 上位机内部段：帧格式与上行帧一致，下位机可发但当前没必要；这几帧由后端自造、走独立 WS 消息 */
+  Status = 0xe0,
+  Alert = 0xe1,
+  ChartSuggest = 0xe2,
+  /** 心跳回应：收到 Ping 即回，无 payload，整帧 A5 FF FF */
   Pong = 0xff,
 }
 
@@ -33,23 +37,23 @@ const CMD_POST_VALUES: ReadonlySet<number> = new Set<number>(
 
 /** 上位机 → 主控 */
 export const enum CmdGet {
+  /** 目录请求与上行目录帧同号（0~3） */
   RequestTunable = 0,
   RequestMonitor = 1,
-  Subscribe = 2,
-  /** 调参写入：[index][value×8B 定长]，类型查调参表，不足 8B 高位补零 */
-  SetTunable = 3,
-  /** 请求动作命令目录（无 payload），主控分批回 CMDDirectory */
-  RequestCommand = 4,
+  RequestCommand = 2,
+  /** 请求按键目录，payload 同 requestDir：[len][index...]，len=0 全量；与上行 KeyDirectory 同号 */
+  RequestKeyDir = 3,
+  /** 订阅改档：[index][tag] */
+  Subscribe = 4,
+  /** 调参写入：[index][value×8B 定长]，类型查调参表，不足 8B 高位补零。
+      ⚠ 5 与上行 CmdPost.Response 同值但方向相反，靠方向自解释。 */
+  SetTunable = 5,
   /**
    * 按键事件（下行）：[index][state]。state 是"接下来的期望电平"（1=按下 0=抬起），
    * 按下/松开回调各对应一次边沿；同一电平重复下发不产生新边沿 → 幂等，重发安全。
    * 固件处理完必须回 Response（与动作命令同等待遇），否则后端按 0.1s 超时重发。
-   * ⚠ 数值 5 与上行 CmdPost.Response 相同但方向相反：
-   *   5 上行 = 通用回执（主控→上位机），5 下行 = 按键事件（上位机→主控），语义无关。
    */
-  KeyEvent = 5,
-  /** 请求按键目录，payload 同 requestDir：[len][index...]，len=0 全量；与上行 KeyDirectory 同号 */
-  RequestKeyDir = 6,
+  KeyEvent = 6,
   /** 0x07 起留空，扩展时再安排 */
   /** 心跳：每 80ms 发一帧，无 payload，整帧 A5 FF FF */
   Ping = 0xff,
@@ -74,13 +78,9 @@ export const enum ValueType {
   Other = 14,
 }
 
-/** 监控 tag 单字节位域，与 my_main.h 的 MENU_TAG_* 常量一一对应 */
-export const MONITOR_TAG_SUB = 0x80 // bit7：是否推送
-export const MONITOR_TAG_FAST = 0x40 // bit6：高速区（每拍）还是低速区（8相轮转）
-export const MONITOR_TAG_GETTER = 0x20 // bit5：值为下位机 float() 函数取数（只读，不占用 RAM 指针）
-export const MONITOR_TAG_KIND_MASK = 0x07 // bit2~0：语义种类
+/** 监控 tag：bit7 订阅 / bit6 高速 / bit5 getter / bit4~3 预留 / bit2~0 语义种类 */
 
-/** 语义种类（tag & KIND_MASK）：位置量由场地图按 kind 取数喂图，订阅档位与普通量一样可自由切换 */
+/** 语义种类（tag 低 3 位）：位置量由场地图按 kind 取数喂图，订阅档位与普通量一样可自由切换 */
 export const enum MonitorKind {
   None = 0,
   PosX = 1,
@@ -89,27 +89,23 @@ export const enum MonitorKind {
 }
 
 export function tagSubscribed(tag: number): boolean {
-  return (tag & MONITOR_TAG_SUB) !== 0
+  return getBit(tag, 7) !== 0
 }
 export function tagFast(tag: number): boolean {
-  return (tag & MONITOR_TAG_FAST) !== 0
+  return getBit(tag, 6) !== 0
 }
 export function tagKind(tag: number): MonitorKind {
-  return (tag & MONITOR_TAG_KIND_MASK) as MonitorKind
+  return getLow(tag, 3) as MonitorKind
 }
 
-/** 动作命令 tag 单字节位域，与 communication.h 的 CMD_TAG_* 常量一一对应 */
-export const CMD_TAG_RANGE = 0x80 // bit7：是否带取值范围（预留）
-export const CMD_TAG_ARGC_MASK = 0x70 // bit6~4：参数个数 0~7
-export const CMD_TAG_ARGC_SHIFT = 4
-export const CMD_TAG_SPEC_MASK = 0x0f // bit3~0：特化命令
-/** 特化命令类型（tag & SPEC_MASK）：0 普通，1 停车，其余暂未定义 */
+/** 动作命令 tag：bit7 带范围 / bit6~4 参数个数 / bit3~0 特化命令 */
+/** 特化命令类型（tag 低 4 位）：0 普通，1 停车，其余暂未定义 */
 export const enum CmdSpec {
   Normal = 0,
   Stop = 1,
 }
 export function cmdSpec(tag: number): CmdSpec {
-  return (tag & CMD_TAG_SPEC_MASK) as CmdSpec
+  return getLow(tag, 4) as CmdSpec
 }
 
 
@@ -221,14 +217,6 @@ export class ValueEvent {
   ) {}
 }
 
-export class EchoEvent {
-  readonly kind = 'echo'
-  constructor(
-    readonly index: number,
-    readonly value: any,
-  ) {}
-}
-
 export class CmdDirectoryEvent {
   readonly kind = 'cmdDirectory'
   constructor(readonly item: CmdDirItem) {}
@@ -266,7 +254,6 @@ export class PongEvent {
 export type RxEvent =
   | DirectoryEvent
   | ValueEvent
-  | EchoEvent
   | CmdDirectoryEvent
   | KeyDirectoryEvent
   | ResponseEvent
@@ -274,46 +261,63 @@ export type RxEvent =
 
 /* ===== Response 帧（与 backend protocol.py 一一对应）=====
    帧: A5 | Response | L | 原话cmd | status | 附加段 | 原话payload | XOR
-   status 固定在 p[2]。附加段长度由 status 自己给出：
-     0x00                   OK 无附加段（传完通知 / 通用 OK）
-     0x80（OK+info）/ 内定err类       [len][data...]，len=0 即不带内容
-     串类                   裸串 data...，长度 = status & 0x3F（低 6 位就是串长）
+   status 固定在 p[2]。附加段长度由 status 位运算得出，帧里不带 [len]：
+     0x00                   0B
+     0x80                   [1B len][变长 data]，通用容器、不限于目录（唯一自描述分支）
+     串类                    裸串，长度 = status & 0x3F
+     内定err·bit5=0         0B（纯裸 status，低5位 = err号）
+     内定err·bit5=1         (低5位)+1（定长 info）
    原话payload 在帧尾、只做 ACK 匹配，长度由 L 反推；长度 0 = 匹配该 cmd 全部。
-   status 按范围分四类 + 两个 OK 特殊点（位运算同构）：
-     0x00      OK 无 info / 0x80      OK + info（整表请求收到即回，info=1B 表项数）
-     0x01~0x3F 需补发+串类 / 0x40~0x7F 需补发+内定err类
-     0x81~0xBF 明确拒绝+串类 / 0xC0~0xFF 明确拒绝+内定err类
-   OK 族 = (status & 0x7F) === 0；低 6 位两类都有实义：串类=串长，内定err类=err号。 */
-export const RESP_OK = 0x00
-export const RESP_OK_INFO = 0x80
-export const RESP_OK_FAMILY_MASK = 0x7f
-export const RESP_CLASS_MASK = 0x80
-export const RESP_MODE_MASK = 0x40
-export const RESP_PAYLOAD_MASK = 0x3f
+   分区（位运算同构）：bit7 类别 / bit6 串类·内定err / bit5 有无 info / 低5位值
+     0x00 OK 无 info / 0x80 OK+info 容器
+     0x01~0x3F 需补发+串类 / 0x81~0xBF 明确拒绝+串类
+     0x40~0x5F 需补发+内定err·无info / 0xC0~0xDF 拒绝+内定err·无info
+     0x60~0x7F 需补发+内定err·有info / 0xE0~0xFF 拒绝+内定err·有info */
+// 通用位操作：n 从最低位 0 起，不绑定任何协议字段。
+export function getBit(v: number, n: number): number {
+  return (v >> n) & 1
+}
+export function getLow(v: number, n: number): number {
+  return v & ((1 << n) - 1)
+}
 
-/** 内定err号（status = 0x40|n 需补发 / 0xC0|n 明确拒绝），与 firmware/backend 同名同值 */
-export const RESP_REJECT_INDEX_RANGE = 0xc0 | 1 // 下标超表
+/** 通用响应帧 status 全字节；与 include/communication.h 的 RespStatus 同名同值。 */
+export const enum RespStatus {
+  ok = 0x00,
+  retry = 0x40,
+  xor_error = 0x41,
+  retry_info = 0x60,
+  ok_info = 0x80,
+  reject = 0xc0,
+  index_error = 0xc1,
+  busy = 0xc2,
+  cmd_unknown = 0xc3,
+  reject_info = 0xe0,
+}
 
-/** 内定err中文名（status 全字节为键；与 backend _RESP_ERR_NAMES_ZH、固件 communication.h 同步）。
-    拒绝类顺位：Generic=0 / IndexRange=1 / Busy=2 / UnknownCmd=3 / InFlight=4 */
+/** 附加段字节数：纯位运算，帧内不自描述（0x80 的 [len] 由 decodeResponse 单独读）。 */
+export function respInfoLen(status: number): number {
+  if (getLow(status, 7) === 0) return 0
+  if (getBit(status, 6)) {
+    return getBit(status, 5) ? getLow(status, 5) + 1 : 0
+  }
+  return getLow(status, 6)
+}
+
+/** 内定err·无info → 中文名（status 全字节为键；只有 bit5=0 的 0x40~0x5f / 0xc0~0xdf 会查本表）。 */
 export const RESP_ERR_NAMES_ZH: Record<number, string> = {
-  0x40: '通用重试',
-  0x41: '校验失败',
-  0x42: '目录补发池满',
-  0xc0: '通用拒绝',
-  0xc1: '下标超表',
-  0xc2: '忙',
-  0xc3: '命令字未注册',
-  0xc4: '同表目录在途',
+  [RespStatus.retry]: '通用重试',
+  [RespStatus.xor_error]: '校验失败',
+  [RespStatus.reject]: '通用拒绝',
+  [RespStatus.index_error]: '下标超表',
+  [RespStatus.busy]: '忙',
+  [RespStatus.cmd_unknown]: '命令字未注册',
 }
 
 /** 解 Response 帧 payload：[L][原话cmd][status][附加段][原话payload]。
-    status 固定在 p[2]，附加段长度由 status 自己给出：
-      0x00                 无
-      0x80（OK+info）/ 内定err类     [len][data...]（返回 data，不含长度字节）
-      串类                 裸串（长度 = status & 0x3F，返回整段）
-    原话payload 在帧尾、长度由 L 反推；长度 0 =「无回显 = 匹配该 cmd 全部」。
-    不看命令字、不读原话payload 内容，整帧自描述。与后端 decode_response 同构。 */
+    树形：先 p[1] 原话cmd、再 p[2] status；附加段长度由 status 位运算得出（见 respInfoLen）。
+    0x80 是唯一自描述分支：[1B len][变长 data]，reason 返回 data（不含 len）。
+    帧尾剩余即原话payload；长度 0 =「无回显 = 匹配该 cmd 全部」。与后端 decode_response 同构。 */
 export function decodeResponse(
   p: Uint8Array,
 ): { echoCmd: number; echoPayload: Uint8Array; status: number; reason: Uint8Array } | null {
@@ -321,26 +325,19 @@ export function decodeResponse(
   if (p[0]! < 2 || p[0]! !== p.length - 1) return null
   const echoCmd = p[1]!
   const status = p[2]!
-  let off = 3
-  let info: Uint8Array<ArrayBufferLike> = new Uint8Array(0)
-  if (status !== RESP_OK) {
-    if (status === RESP_OK_INFO || (status & RESP_MODE_MASK) !== 0) {
-      if (off >= p.length) return null // 缺 len
-      const n = p[off]!
-      off += 1 + n
-      if (off > p.length) return null // len 越出帧外
-      info = p.subarray(4, off)
-    } else {
-      off += status & RESP_PAYLOAD_MASK // 串类：低 6 位就是串长，不带长度前缀
-      if (off > p.length) return null
-      info = p.subarray(3, off)
-    }
+  if (status === RespStatus.ok_info) {
+    if (p.length < 4) return null
+    const off = 3 + 1 + p[3]!
+    if (off > p.length) return null
+    return { echoCmd, echoPayload: p.subarray(off), status, reason: p.subarray(4, off) }
   }
+  const off = 3 + respInfoLen(status)
+  if (off > p.length) return null
   return {
     echoCmd,
     echoPayload: p.subarray(off),
     status,
-    reason: info,
+    reason: p.subarray(3, off),
   }
 }
 
@@ -508,14 +505,18 @@ export function buildFrame(cmd: CmdGet | number, payload: number[] = []): Uint8A
   return frame
 }
 
-/* ===== 上位机内部段 0xE0~0xEF：后端自己造的帧，不下发主控 =====
-   作为独立 WS 二进制消息发送，不混进下位机原始字节流；
+/* ===== 上位机内部段 0xe0~0xef：Cmd 编号已并入 CmdPost =====
+   后端自己造的帧、不下发主控；作为独立 WS 二进制消息发送，
    前端 onmessage 按 Cmd 先截下来，不进 FrameParser。 */
-export const CMD_UI_STATUS = 0xe0
-export const CMD_UI_ALERT = 0xe1
-export const CMD_UI_CHART_SUGGEST = 0xe2
 
-/** 与后端 protocol.py 同名同值；对应 config.json 的 max_groups/max_items（桌面端 4 通道 × 4 条）。 */
+/** 与后端 protocol.py 同名同值；uiStatus 帧 payload 的 state 字段。 */
+export enum UiState {
+  Connecting = 0,
+  Connected = 1,
+  Error = 2,
+}
+
+/** 曲线建议帧组数/每组上限：与后端 config.json 的 max_groups/max_items 同名同值，改配置须同步此处。 */
 export const UI_SUGGEST_MAX_GROUPS = 4
 export const UI_SUGGEST_MAX_ITEMS = 4
 
@@ -532,9 +533,9 @@ export function decodeUiFrame(d: Uint8Array): UiFrame | null {
   if (xor !== d[d.length - 1]) return null
   const p = d.subarray(2, d.length - 1)
   const dec = new TextDecoder('utf-8')
-  if (d[1] === CMD_UI_STATUS && p.length >= 2) return { kind: 'uiStatus', state: p[0]! }
-  if (d[1] === CMD_UI_ALERT && p.length >= 2) return { kind: 'uiAlert', cmd: p[0]! }
-  if (d[1] === CMD_UI_CHART_SUGGEST) {
+  if (d[1] === CmdPost.Status && p.length >= 2) return { kind: 'uiStatus', state: p[0]! }
+  if (d[1] === CmdPost.Alert && p.length >= 2) return { kind: 'uiAlert', cmd: p[0]! }
+  if (d[1] === CmdPost.ChartSuggest) {
     const groups: number[][] = []
     let off = 0
     for (let ch = 0; ch < UI_SUGGEST_MAX_GROUPS; ch++) {
@@ -579,14 +580,14 @@ export function requestMonitor(indices?: number[]): Uint8Array {
  * sub=false 即退订，与订阅是同一条命令，无需单独的退订命令。
  */
 export function subscribe(index: number, sub: boolean, fast: boolean): Uint8Array {
-  const tag = (sub ? MONITOR_TAG_SUB : 0) | (fast ? MONITOR_TAG_FAST : 0)
+  const tag = (sub ? 0b10000000 : 0) | (fast ? 0b01000000 : 0)
   return buildFrame(CmdGet.Subscribe, [index, tag])
 }
 /** 心跳帧 A5 FF FF，80ms 一发；主控回同形帧 Pong */
 export function ping(): Uint8Array {
   return buildFrame(CmdGet.Ping)
 }
-/** 调参写入帧：[index][value 8B]，主控回 TunableEcho 确认真实生效值 */
+/** 调参写入帧：[index][value 8B]，主控回通用 Response 确认 */
 export function setTunable(index: number, type: ValueType, value: any): Uint8Array {
   return buildFrame(CmdGet.SetTunable, [index, ...encodeValue8(type, value)])
 }
@@ -755,15 +756,6 @@ export class FrameParser {
               } else {
                 this.expect = 1 + this.payload[0]!
               }
-            } else if (this.cmd === CmdPost.TunableEcho) {
-              // 调参回显：[type][index][value]，type 前缀自带宽度，解帧不查表
-              // （与后端 protocol.py 同步）。width=0 的 type 不合法：流错位，重找帧头
-              const sz = valueSize(this.payload[0]! as ValueType)
-              if (sz === 0) {
-                this.state = RxState.WaitHead
-              } else {
-                this.expect = 2 + sz
-              }
             } else if (this.cmd === CmdPost.KeyDirectory) {
               // 按键目录：[index][name_len][name]，收够 2B 即定长；必须在 dirLen 兜底之前判定
               const total = keyDirLen(this.payload, this.len)
@@ -777,8 +769,8 @@ export class FrameParser {
               const total = cmdDirLen(this.payload, this.len)
               if (total >= 0) this.expect = total
             } else if (this.cmd === CmdPost.Response) {
-              // 响应帧 [payloadlen][原话cmd][原话payload][status][原因串]：
-              // payloadlen 最小 2（原话cmd+status），0/1 只可能是流错位，重找 A5
+              // 响应帧 [L][原话cmd][status][附加段][原话payload]：
+              // L 最小 2（原话cmd+status），0/1 只可能是流错位，重找 A5
               if (this.payload[0]! < 2) {
                 this.state = RxState.WaitHead
               } else {
@@ -850,16 +842,6 @@ export class FrameParser {
         }
         break
       }
-      case CmdPost.TunableEcho: {
-        // [type][index][实际生效值]：type 前缀自带宽度，不查表
-        if (this.len < 2) return
-        const type = p[0]! as ValueType
-        if (valueSize(type) === 0) return
-        const index = p[1]!
-        const value = decodeValue(new DataView(p.buffer, p.byteOffset + 2), 0, type)
-        onEvent(new EchoEvent(index, value))
-        break
-      }
       case CmdPost.KeyDirectory: {
         // [index][name_len][name]
         if (this.len < 2) return
@@ -895,7 +877,7 @@ export class FrameParser {
           off += flen
         }
         // tag bit7=1：每字段一对 min/max，与该字段同类型、同宽度（valueSize），按字段顺序排列
-        if (tag & CMD_TAG_RANGE) {
+        if (getBit(tag, 7)) {
           for (const f of fields) {
             const sz = valueSize(f.type)
             if (sz === 0 || off + 2 * sz > this.len) break // str/other 无范围；或帧被截断

@@ -27,16 +27,26 @@ import type {
   TransportCallbacks,
 } from './transport'
 import { loadPrefs } from './persist'
-import { decodeUiFrame } from './protocol'
+import { decodeUiFrame, UiState } from './protocol'
 
 const CONNECT_TIMEOUT_MS = 5000
 
-/** 按页面来源推导：http 页面 → ws://，https 页面 → wss://。
- *  https 页面拿到的是 wss://，而局域网 backend 通常没配 TLS，那种场景要在设置页
- *  手动填 ws://<局域网IP>:8000/ws（能否放行见 openWs 的说明）。 */
+/** 页面主机是否为局域网 IPv4（10/8、172.16/12、192.168/16）。
+ *  这种页面本身由本机静态服务提供，手机/其他设备经局域网访问时后端就在同一台机器。 */
+function isLanHost(host: string): boolean {
+  const m = /^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(host)
+  if (!m) return false
+  const a = Number(m[1])
+  const b = Number(m[2])
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
+}
+
+/** 默认后端地址：Python backend 普遍跑在本机，即使页面由公网静态托管也回 127.0.0.1；
+ *  只有页面本身就是从局域网 IP 打开时才沿用该 IP，保证手机等设备能连回同一台机器。
+ *  backend 无 TLS，默认一律 ws://；需要 wss 时手动填写完整地址。 */
 export function defaultWsUrl(): string {
-  const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:'
-  return `${scheme}//${location.hostname}:8000/ws`
+  const host = isLanHost(location.hostname) ? location.hostname : '127.0.0.1'
+  return `ws://${host}:8000/ws`
 }
 
 /** 当前生效的后端 WS 地址：持久化覆盖值优先，否则推导 */
@@ -175,7 +185,11 @@ export class WsTransport implements SerialTransport {
           if (ui) {
             if (ui.kind === 'uiStatus') {
               const state: ConnState =
-                ui.state === 1 ? 'connected' : ui.state === 2 ? 'error' : 'connecting'
+                ui.state === UiState.Connected
+                  ? 'connected'
+                  : ui.state === UiState.Error
+                    ? 'error'
+                    : 'connecting'
               const message =
                 state === 'connected' ? '已连接 V5' : state === 'error' ? '连接失败' : '正在连接…'
               this.cb.onStatus(state, message)

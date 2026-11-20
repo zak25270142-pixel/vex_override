@@ -83,9 +83,9 @@ class Config:
     本值，所以满长帧一包只能放一帧；只有短帧（订阅、Ping、小 payload 命令）才能
     合包。这是刻意的：拆帧会让固件的解帧假设失效。改大可能超过 MTU 或触发丢包。"""
     batch_max_acks: int
-    """单数据报内"会产生 Response 的帧"上限（条）。固件 RESP_QUEUE_DEPTH=8，队列
-    满时丢最新 ACK，所以这里刻意小于 8，给同一窗口里其它回执（SetTunable echo、
-    目录 OK）留位置。改大表现为回执被丢、超时重发变多。"""
+    """单数据报内"会产生 Response 的帧"上限（条）。短帧合包时才可能攒到多条：
+    固件在 rx 任务里逐帧直接回、没有回执队列，这里限制一报里的 need_ack 数量，
+    免得回执扎堆、把 ACK 匹配与超时重发挤在同一窗口。改大表现为重发变多。"""
 
     # ---- UDP 接收 ----
     buffer_bytes: int
@@ -94,19 +94,39 @@ class Config:
     """单次 recvfrom 的上限（字节）。整帧最长 448B，一报可并多帧，这里留足余量
     即可；65535 是 UDP 单报文的系统硬上限。"""
 
+    # ---- 串口识别：换下位机改 JSON ----
+    serial_port: str
+    """指定串口名（COM5 / /dev/ttyACM0），空串 = 不指定。指定后不再看 vid / desc，
+    只打开这个口试 Pong；本机没有这个口也会去试（打开失败只记一条 warning）。"""
+    serial_match_vids: list[str]
+    """自动探测认可的 USB VID，写十六进制字符串（"0x2888"），使用点转 int。命中
+    即用，不再退到 desc。接普通串口设备换成对应芯片的 VID（CH340 / CP210x 等）。"""
+    serial_match_desc: list[str]
+    """自动探测认可的 pyserial 描述子串（小写比较），**只在 vid 列表为空时生效**。
+    vid / desc 都留空 = 本机全部串口都当候选，会逐个独占打开（打开即打断别人）。"""
+    serial_round_gap_s: float
+    """一轮候选口全部探完、都没命中后的等待（秒），再开下一轮。0 = 立刻重来（V5
+    专用场景）。通用上位机接别人的设备时调大（如 5），少占串口——这是「多久探一次」，
+    与「一次等多久」（find_timeout_s）是两件事。"""
+    serial_open_settle_s: float
+    """打开串口后到发第一个 Ping 的静置（秒）。USB 转串口常在打开时被 DTR/RTS 复位、
+    bootloader 要 0.5~2s 才跑用户程序；V5 CDC 不需要，默认 0。"""
+
     # ---- 探测与心跳 ----
     heartbeat_gap_s: float
     """心跳间隔（秒）。80ms 一发 Ping，保证固件 300ms 巡视窗口
     （LINK_PATROL_TICKS=30）内至少 3 个 Ping；改大直接改变掉线语义，改小只多占带宽。"""
     find_timeout_s: float
-    """单个候选口 / WS 连接等 Pong 的时长（秒）。主控 10ms 一拍即回，120ms 留有
-    十倍余量；窗口内还会每 30ms 补发一次，防首帧丢在枚举窗口。"""
+    """单个候选口 / WS 连接等 Pong 的时长（秒）。下位机收到 Ping 即回 Pong，
+    120ms 是纯保守余量；窗口内还会每 30ms 补发一次，防首帧丢在枚举窗口。
+    接复位慢的普通串口设备时调大，并配合 serial_open_settle_s。"""
     find_retry_gap_s: float
-    """探测失败（没插 VEX / UDP 或 WS 端口被占）后的重试间隔（秒）。"""
+    """探测失败（没插设备 / UDP 或 WS 端口被占）后的重试间隔（秒）。"""
     poll_gap_s: float
     """UDP / WS 探测线程轮询握手事件的粒度（秒）。"""
     port_try_gap_s: float
-    """串口轮询换下一个候选口前的间隔（秒），给取消标志一个落脚处。"""
+    """串口轮询换下一个候选口前的间隔（秒），给取消标志一个落脚处。
+    候选口多（识别三字段全空时会试全部串口）时调大，少去抢其它程序正在用的口。"""
     udp_peer_wait_s: float
     """向一个 peer 发探测 Ping 后等待 Pong 的时长（秒）。"""
     peer_switch_timeout_s: float

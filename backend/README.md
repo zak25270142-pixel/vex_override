@@ -57,7 +57,7 @@ JSON 没有注释语法，每个字段“为什么是这个数”的推理写在
 | `discovery_magic` | HDU | 0xFE 发现帧魔数 | 设备登记全丢 | 必须正好 3 字节 ASCII |
 | `discovery_name_max` | 16 | 发现帧名字长度上限 | 调小→合法登记帧被丢；调大→无收益 | 固件 `DISCOVERY_NAME_MAX` |
 | `discovery_len_clear` | 255 | 清除登记哨兵 | 清除帧被当超长名丢弃 | 固件 `DISCOVERY_NAME_CLEAR` |
-| `req_list_max` | 48 | 目录补发 index 列表上限 | 固件整帧拒绝 | V5 `REQ_BUF_CAP=48`（池只放下标，单段上限 48）；Hi3861 `REQ_LIST_MAX=16`，连它时改填 16 |
+| `req_list_max` | 48 | 目录补发 index 列表上限 | 固件整帧拒绝 | V5 / Hi3861 的 `REQ_BUF_CAP=48`（两端共用池，只放下标，单段上限 48） |
 | `cmd_action_min` / `cmd_action_max` | 128 / 159 | 动作命令段 | 命令被误判、停车失效 | 固件 `CMD_BASE` |
 | `fw_lag_stale_ms` | 300 | 监控项判旧阈值 | 新鲜度误判 | 固件 `LINK_PATROL_TICKS=30` |
 | `fw_lag_extrapolate_cap_ms` | 60000 | lag 外推封顶 | 回绕后旧值被当新鲜 | 16 位时间戳 65.5s 回绕 |
@@ -70,11 +70,16 @@ JSON 没有注释语法，每个字段“为什么是这个数”的推理写在
 | `min_gap_ms` | 2 | UDP 数据报最小发送间隔（ms） | 丢包变多（不报错） | 实测 448B 单包 2/3/5ms 丢 1.25%/2.75%/1.50% |
 | `batch_window_s` | 0.005 | 攒包窗口（秒） | 延迟 / 包数变化 | — |
 | `batch_max_bytes` | 480 | 单数据报字节上限 | 超 MTU、丢包（不报错） | `max_payload + 3`（现值 445 → 整帧 448B）；满长帧一包只放一帧 |
-| `batch_max_acks` | 6 | 单数据报内需回执帧上限 | 回执被丢、重发变多 | 固件 `RESP_QUEUE_DEPTH=8`，刻意留余量 |
+| `batch_max_acks` | 6 | 单数据报内需回执帧上限 | 回执扎堆、重发变多 | 上位机攒包节流：固件 rx 逐帧直接回、无回执队列，留余量给 ACK 匹配 |
 | `buffer_bytes` | 4194304 | PC 侧接收缓冲（字节） | 丢包（不报错） | — |
 | `max_packet_bytes` | 65535 | 单次 recvfrom 上限（字节） | 大包被截断 | UDP 单报文系统硬上限；整帧按 `max_payload` 计算 |
+| `serial_port` | "" | 指定串口名（空串=自动探测） | 连不上 | COM5 / `/dev/ttyACM0`；优先级最高 |
+| `serial_match_vids` | ["0x2888"] | 认可的 USB VID（十六进制字符串） | 目标口被漏掉 | 设备管理器里的 VID；普通串口换成芯片 VID |
+| `serial_match_desc` | vex, user | 认可的描述子串（**仅 vid 为空时生效**） | 目标口被漏掉 | pyserial `description` |
+| `serial_round_gap_s` | 0.0 | 一轮探测完到下一轮的等待（秒） | 探测变慢 / 占用变多 | 通用上位机调大（如 5），少占别人的口 |
+| `serial_open_settle_s` | 0.0 | 打开后到首个 Ping 的静置（秒） | 复位慢的设备来不及应答 | USB 转串口 DTR 复位 + bootloader 0.5~2s |
 | `heartbeat_gap_s` | 0.08 | 心跳间隔（秒） | 掉线误判（不报错） | 固件 `LINK_PATROL_TICKS=30`，300ms 窗口内至少 3 个 Ping |
-| `find_timeout_s` | 0.12 | 单个候选口 / WS 等 Pong 的时长（秒） | 探测变慢或误判 | 主控 10ms 一拍即回，留十倍余量 |
+| `find_timeout_s` | 0.12 | 单个候选口 / WS 等 Pong 的时长（秒） | 探测变慢或误判 | 主控收到 Ping 即回 Pong，120ms 是纯保守余量 |
 | `find_retry_gap_s` | 1.0 | 探测失败后的重试间隔（秒） | 重连变慢 | — |
 | `poll_gap_s` | 0.05 | UDP / WS 探测线程轮询粒度（秒） | 握手变慢 | — |
 | `port_try_gap_s` | 0.05 | 串口换下一个候选口前的间隔（秒） | 探测变慢 | — |
@@ -86,10 +91,15 @@ JSON 没有注释语法，每个字段“为什么是这个数”的推理写在
 | `pong_timeout_s` | 0.3 | 串口 / WS 判丢线的 Pong 超时（秒） | 掉线误判（不报错） | 固件 `LINK_PATROL_TICKS=30`，与心跳同一把 300ms 尺 |
 | `udp_pong_timeout_s` | 2.0 | UDP 判丢线的 Pong 超时（秒） | 掉线误判（不报错） | Hi3861 实测 p99 14.6ms / max 80ms；STA 断线后 3s 重连 |
 
+串口识别按 `serial_port` > `serial_match_vids` > `serial_match_desc` **逐级生效**（不是并集）：
+有 port 就只看 port，vid 有值就不看 desc。三者全空 = 本机**全部串口**都当候选，会逐个
+独占打开；接别人的设备时用 `serial_round_gap_s` 拉开探测间隔，别一直占着别人的口。
+
 **改错不会报错、只会表现为丢包 / 掉线误判的字段**：`min_gap_ms`、
 `batch_window_s`、`batch_max_bytes`、`batch_max_acks`、
 `buffer_bytes`、`heartbeat_gap_s`、`pong_timeout_s`、
-`udp_pong_timeout_s`。调这些值时先改一点、看日志里的丢包 / 掉线记录。
+`udp_pong_timeout_s`、`serial_round_gap_s`、`serial_open_settle_s`。调这些值时先改一点、
+看日志里的丢包 / 掉线记录。识别三字段改错也不报错，只会表现为「找不到设备」或「开了不该开的口」。
 
 **留在代码里、不进 JSON 的两类**：
 
@@ -98,13 +108,15 @@ JSON 没有注释语法，每个字段“为什么是这个数”的推理写在
    逻辑——后端/前端的分支是硬编码的（`if cmd == CmdPost.MonitorValue`），放进 JSON
    只会造成“改个数字就能适配”的错觉。真要换协议就得三端一起改源码。
 2. 下行优先级与部署参数：`PRI_STOP` / `PRI_UI` / `PRI_SCRIPT`（改错破坏“停车永远第一”）；
-   `V5_PORT` / `V5_BAUD` / `V5_UDP_*` / `V5_WS_*` / `DEFAULT_UDP_PORT` /
-   `DEFAULT_WS_PORT` / `VEX_VID`（已有环境变量覆盖机制，两套来源会打架）。
+   `V5_BAUD` / `V5_UDP_*` / `V5_WS_*` / `DEFAULT_UDP_PORT` /
+   `DEFAULT_WS_PORT`（已有环境变量覆盖机制，两套来源会打架）。
 
 长度 / 容量 / 标识类的协议参数（`frame_head` / `max_payload` / `discovery_*` /
 `req_list_max` / `cmd_action_*` / `fw_lag_*`）**不在**上面两类里：改数值即可适配、
 解析逻辑不变，所以放 config.json。前端的帧长上限走设置页（本地持久化），
 判据是“前端 ≥ 后端 `max_payload`”，不要求两边相等。
+串口识别与会话参数（`serial_port` / `serial_match_vids` / `serial_match_desc` /
+`serial_round_gap_s` / `serial_open_settle_s`）同属此类：换下位机只改数值，解析逻辑不变。
 
 配置文件缺失、某段或某字段缺失、JSON 写坏时，启动直接抛原始异常（`FileNotFoundError` /
 `KeyError` / `TypeError` / `JSONDecodeError`），不设默认值回退、不做范围检查。
@@ -162,7 +174,7 @@ cd d:\work\vex\test1\backend
 按「请求发出去了吗 → 字节回来了吗 → 帧凑出来了吗 → 目录来了吗」四段定位：
 
 1. **发请求后一个字节都没回**（最常见）：① 后端模式下确认只有一方在占串口（浏览器不要同时直连）；② 主控里跑的程序必须是带二进制通信协议的版本——旧程序不认识 A5 帧，收到也不会回；③ 确认主控屏幕上用户程序正在运行（不是停在下载/选择界面）；④ 换一根支持数据的 USB 线、直连电脑 USB 口再试。
-2. **选错口**：V5 会枚举出两个串口，且两个口 VID/PID 相同、系统区分不了。后端把带 VEX 标识的口（VID 0x2888 / 描述符含 vex·user）都当候选，逐个发 Ping、每口最多等 120ms（30ms 补发一次），只留回 Pong 的 User 口，其余口无应答即关闭。设了 `V5_PORT` 时跳过这层过滤、只探测指定的口——这时要自己确认填的是 User 口。前端直连模式要选「User 口 / User Port」。
+2. **选错口**：后端按 `config.json` 的 `serial_port` > `serial_match_vids` > `serial_match_desc` 逐级筛候选（默认只认 VEX VID 0x2888），逐个发 Ping、每口最多等 120ms（30ms 补发一次），只留回 Pong 的口。接普通串口设备就把 VID 换成对应值（或填 `serial_port` 直连），三者全空则会试本机全部串口。V5 本身会枚举出两个 VID/PID 相同、系统区分不了的口，只有跑用户程序的 User 口回 Pong。前端直连模式要选「User 口 / User Port」。
 3. **字节有回但帧全是坏的**：数据损坏/错位——检查是否串了其他设备的数据；或固件与前后端版本不匹配。
 4. **链路通但对方不讲这个协议**（帧头后的命令字全不认识）：固件还是旧版，重新下载。
 5. **以上都正常但表格不出来**：点「获取调参表 / 获取实参表」请求目录；个别量没数据，查该项订阅档位是否为「未订阅」。
@@ -363,7 +375,7 @@ while ...:
 
 - 停车按“脚本在不在跑”分流：脚本在跑时按任意停车按钮 → 杀脚本（置 abort、清脚本队列）+ **全部**停车命令；脚本没在跑 → 只发按钮对应的那一条，不连坐、不置 abort。脚本自己调 `v.stop()` 也只发指定的那一条（默认「停止底盘」）。`/api/stop` 是无条件全量的外部紧急入口。停车帧一律 `PRI_STOP` 插队
 - `cmd` 参数个数必须与命令目录完全一致，少参/多参都会 400；目录里带取值范围的字段（tag bit7）还会校验上下限，越界同样 400
-- 心跳与重连：后端 80ms 一发 Ping；下位机 300ms 收不到 Ping 会停推监控（link_ok，communication.h LINK_PATROL_TICKS=30）。串口 / WS 超过 0.3s 收不到 Pong 判掉线并自动重连（重连后自动重拉目录、补发订阅）；WiFi/UDP 的 Pong 超时放宽到 2.0s，且 UDP 本身只清 peer 回发现态、不报 disconnected，由选路仲裁层补报并回三探测。掉线后先按上次对端定向重试 250ms×6（预算 1.5s），用尽后转轮询（串口逐口 120ms、UDP 等广播 1.2s）；默认只开带 VEX 标识的口（VID 0x2888 / 描述符含 vex·user），非 VEX 设备的串口一律不抢占；设了 `V5_PORT` 时只开指定口、跳过该过滤
+- 心跳与重连：后端 80ms 一发 Ping；下位机 300ms 收不到 Ping 会停推监控（link_ok，communication.h LINK_PATROL_TICKS=30）。串口 / WS 超过 0.3s 收不到 Pong 判掉线并自动重连（重连后自动重拉目录、补发订阅）；WiFi/UDP 的 Pong 超时放宽到 2.0s，且 UDP 本身只清 peer 回发现态、不报 disconnected，由选路仲裁层补报并回三探测。掉线后先按上次对端定向重试 250ms×6（预算 1.5s），用尽后转轮询（串口逐口 120ms、UDP 等广播 1.2s）；默认只开 config.json 识别依据命中的口（VEX VID 0x2888），其余串口一律不抢占；接普通设备改识别依据，填了 `serial_port` 时只开这个口、跳过其余条件
 - 目录缓存：连上后自动拉四张表并按 index 缓存原始帧，多客户端重复请求不打车；怀疑缓存过期/半表时 `POST /api/dirs/refresh` 强制刷新（或脚本里 `v.refresh_dirs()`）
 - 脚本退出：曾 `sub("push"/"both")` 的项应显式 `unsub`，或 finally 里 `v.clear_script_subs()` 一键清掉 script 侧订阅意图
 - 不内置看门狗，按测试场景自行在脚本里超时 `v.stop()`

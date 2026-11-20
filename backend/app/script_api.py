@@ -368,9 +368,7 @@ class VexScript:
             self._sess.close()
 
 
-# 监控 tag 的 fast 位（bit6 = 0x40）
-# fetch_tables 用它挑高速那个槽，避免订到 80ms 才更新一次的陈旧值。
-_TAG_FAST = 0x40
+# fetch_tables 挑高速那个槽，避免订到 80ms 才更新一次的陈旧值。
 
 # motor_id 的编号约定：每 3 台一组（0~2 左、3~5 右）。这是**脚本接口的编号规则**，
 # 与固件里组的实际台数是两回事——所以只出现在"全局编号 → (组, 组内下标)"这一处换算里。
@@ -483,7 +481,7 @@ class BackendLink:
             if it is None:
                 continue
             name = it["name"]
-            fast = bool(it["tag"] & _TAG_FAST)
+            fast = bool(it["tag"] & 0b01000000)
             if name not in self.monitor_table or (fast and not self._mon_fast.get(name)):
                 self.monitor_table[name] = k
                 self._mon_fast[name] = fast

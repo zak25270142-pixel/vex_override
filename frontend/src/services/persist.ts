@@ -58,7 +58,7 @@ export interface LayoutPrefs {
 export interface Prefs {
   autoConnect: boolean
   demo: boolean
-  /** 后端模式：经本机 Python backend(ws://127.0.0.1:8000) 中转，与 demo 互斥 */
+  /** 后端模式：经 Python backend WS 中转（地址按页面来源推导、可覆盖），与 demo 互斥 */
   backend: boolean
   /** 后端 WS 地址覆盖值；null = 按页面来源推导（见 wsTransport.defaultWsUrl） */
   backendUrl: string | null
