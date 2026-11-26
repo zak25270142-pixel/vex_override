@@ -14,7 +14,7 @@ uint16_t USB_Comm::cmd_payload_len(uint8_t cmd)
     case Request_Tunable: // 目录请求带1B长度前缀（[len][index...]），长度运行时才知
     case Request_Monitor:
     case Request_Command:
-    case Request_KeyDir:
+    case Request_KeyColumn:
         return CMD_WAIT_LEN;
     case Ping:
         return 0;
@@ -59,7 +59,7 @@ USB_Comm::USB_Comm(const MENU_ITEM *tunable, uint8_t tunable_len,
     tables[CMD].count = cmd_len;
     tables[CMD].req_cmd = Request_Command;
     tables[KEY].count = key_len;
-    tables[KEY].req_cmd = Request_KeyDir;
+    tables[KEY].req_cmd = Request_KeyColumn;
 }
 
 void USB_Comm::init()
@@ -162,12 +162,12 @@ uint16_t USB_Comm::send_one_column(Table kind, uint8_t index)
         if (kind == TUN)
         {
             items = tunable_items;
-            post_cmd = Post_Tunable_Directory;
+            post_cmd = Post_Tunable_Column;
         }
         else
         {
             items = monitor_items;
-            post_cmd = Post_Monitor_Directory;
+            post_cmd = Post_Monitor_Column;
         }
         const MENU_ITEM &item = items[index];
         uint8_t vlen = value_size(item.data_type); // str/other 为 0
@@ -232,7 +232,7 @@ uint16_t USB_Comm::send_one_column(Table kind, uint8_t index)
         tx_frame[2] = content & 0xFFu;
         tx_frame[3] = content >> 8;
         uint16_t len = pos - 2;
-        send_frame(Post_CMD_Directory, len);
+        send_frame(Post_CMD_Column, len);
         return len + 3;
     }
     case KEY:
@@ -244,7 +244,7 @@ uint16_t USB_Comm::send_one_column(Table kind, uint8_t index)
         tx_frame[3] = name_len;
         memcpy(&tx_frame[4], item.name, name_len);
         uint16_t len = 2 + name_len;
-        send_frame(Post_Key_Directory, len);
+        send_frame(Post_Key_Column, len);
         return len + 3;
     }
     }
@@ -413,7 +413,7 @@ void USB_Comm::handle_command()
     case Request_Command:
         handle_column_request(CMD);
         break;
-    case Request_KeyDir:
+    case Request_KeyColumn:
         handle_column_request(KEY);
         break;
     case Subscribe:

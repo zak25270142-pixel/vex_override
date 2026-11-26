@@ -24,6 +24,7 @@
       <MVisionPage v-else-if="tab === 'vision'" />
       <MConfigPage v-else-if="tab === 'config'" />
       <MKeysPage v-else-if="tab === 'keys'" />
+      <MDevicesPage v-else-if="accessMode === 'backend' && tab === 'devices'" />
     </main>
 
     <!-- 任务下发表：作为布局子项挤入下半屏，把内容盒挤成上半屏（两者各自可滑动） -->
@@ -49,7 +50,8 @@
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { accessMode } from '@/stores/globle'
 import logoUrl from '@/assets/hdu-vex-logo.jpg'
 import MDataPage from './MDataPage.vue'
 import MChartPage from './MChartPage.vue'
@@ -57,13 +59,15 @@ import MFieldPage from './MFieldPage.vue'
 import MVisionPage from './MVisionPage.vue'
 import MConfigPage from './MConfigPage.vue'
 import MKeysPage from './MKeysPage.vue'
+import MDevicesPage from './MDevicesPage.vue'
 import MTaskSheet from './MTaskSheet.vue'
 import MSettingsSheet from './MSettingsSheet.vue'
 import MStopBar from './MStopBar.vue'
 import './mobile.css'
 
-type TabKey = 'data' | 'chart' | 'field' | 'vision' | 'config' | 'keys' | 'task'
-const tabs: { key: TabKey; label: string; icon: string }[] = [
+type TabKey = 'devices' | 'data' | 'chart' | 'field' | 'vision' | 'config' | 'keys' | 'task'
+const allTabs: { key: TabKey; label: string; icon: string }[] = [
+  { key: 'devices', label: '设备', icon: '◇' },
   { key: 'data', label: '数据', icon: '📊' },
   { key: 'chart', label: '曲线', icon: '📈' },
   { key: 'field', label: '场地', icon: '🗺' },
@@ -72,7 +76,13 @@ const tabs: { key: TabKey; label: string; icon: string }[] = [
   { key: 'keys', label: '按键', icon: '⌨️' },
   { key: 'task', label: '任务', icon: '🎯' },
 ]
+const tabs = computed(() =>
+  accessMode.value === 'backend' ? allTabs : allTabs.filter((t) => t.key !== 'devices'),
+)
 const tab = ref<TabKey>('data')
+watch(accessMode, (m) => {
+  if (m !== 'backend' && tab.value === 'devices') tab.value = 'data'
+})
 const showTask = ref(false)
 const showSettings = ref(false)
 

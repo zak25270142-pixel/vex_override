@@ -28,10 +28,10 @@
 
       <span
         class="count"
-        :class="{ 'count--warn': dirView.warn }"
-        :title="dirView.warn ? '目录项数与下位机登记不一致，可点导航栏「刷新」重拉' : ''"
+        :class="{ 'count--warn': columnView.warn }"
+        :title="columnView.warn ? '目录项数与下位机登记不一致，可点导航栏「刷新」重拉' : ''"
       >
-        {{ dirView.text || `共 ${visibleRows.length} 项` }}
+        {{ columnView.text || `共 ${visibleRows.length} 项` }}
       </span>
     </div>
 
@@ -130,7 +130,7 @@ import { computed } from 'vue'
 import { ValueType, tagFast, tagSubscribed, typeName } from '@/services/protocol'
 import {
   connected,
-  dirStatusView,
+  columnStatusView,
   formatValue,
   keyword,
   monitorLatest,
@@ -145,8 +145,8 @@ import {
 } from '@/stores/globle'
 
 /** 当前表对应的目录完整性（调参表→tunable，实参表→monitor） */
-const dirView = computed(() =>
-  dirStatusView(paramTable.value === 'tunable' ? 'tunable' : 'monitor'),
+const columnView = computed(() =>
+  columnStatusView(paramTable.value === 'tunable' ? 'tunable' : 'monitor'),
 )
 
 /** 调参表没有实时推送，显示目录帧里带的初始值；实参表显示实时值 */

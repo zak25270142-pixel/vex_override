@@ -1,25 +1,26 @@
 <template>
   <!-- 按键映射：desktop=纵向列表（可录入/清空），mobile=两列编辑网格，quick=只读绑定 + 快速触发 -->
-  <section class="keymap" :class="`keymap--${variant}`">
+  <div class="keymap-wrap" :class="`keymap-wrap--${variant}`">
     <header class="keymap__head">
+      <slot name="title" />
       <label class="keymap__switch" :class="{ 'keymap__switch--on': keyboardEnabled }">
         <input type="checkbox" :checked="keyboardEnabled" @change="onToggle" />
         <span>{{ keyboardEnabled ? '键盘输入已启用' : '键盘输入已停用' }}</span>
       </label>
       <span
-        v-if="dirView.text"
+        v-if="columnView.text"
         class="keymap__count"
-        :class="{ 'keymap__count--warn': dirView.warn }"
-        :title="dirView.warn ? '按键目录项数与下位机登记不一致，可点导航栏「刷新」重拉' : ''"
+        :class="{ 'keymap__count--warn': columnView.warn }"
+        :title="columnView.warn ? '按键目录项数与下位机登记不一致，可点导航栏「刷新」重拉' : ''"
       >
-        {{ dirView.text }}
+        {{ columnView.text }}
       </span>
       <p v-if="variant !== 'quick'" class="keymap__tip">
         键盘开关只约束触发，不影响录入；点「录入」后按一个键登记，Esc 或点别处取消。
       </p>
       <button
         v-if="variant === 'desktop'"
-        class="kbtn kbtn--off"
+        class="kbtn kbtn--sm kbtn--off"
         :disabled="boundCount === 0"
         @click="clearAll"
       >
@@ -27,6 +28,7 @@
       </button>
     </header>
 
+    <section class="keymap" :class="`keymap--${variant}`">
     <p v-if="lastKey" class="keymap__last">
       最近录入：code={{ lastKey.code }}，key={{ lastKey.key }}
     </p>
@@ -335,11 +337,12 @@
       </div>
     </div>
   </section>
+  </div>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, reactive, ref } from 'vue'
-import { commandMap, connected, dirStatusView, keyMap, sendCommand, stopCmds } from '@/stores/globle'
+import { commandMap, connected, columnStatusView, keyMap, sendCommand, stopCmds } from '@/stores/globle'
 import { isEditable, keyInput } from '@/services/keyInput'
 
 /** desktop=键盘绑定 + 鼠标点击触发；mobile=纯触屏网格；quick=右栏/手机按键页（只读绑定 + 快速触发） */
@@ -352,7 +355,7 @@ const keyboardEnabled = keyInput.keyboardEnabled
 const keyRows = computed(() => Object.values(keyMap).sort((a, b) => a.index - b.index))
 const cmdRows = computed(() => stopCmds.value)
 /** 按键目录完整性（后端 key 表）：项数与缺失状态；无数据时不显示 */
-const dirView = computed(() => dirStatusView('key'))
+const columnView = computed(() => columnStatusView('key'))
 /** 已配置键盘绑定的事件数量：0 时禁用「全部清空」 */
 const boundCount = computed(
   () => Object.values(keyInput.bindings).filter((b) => b.codes.length > 0).length,
@@ -536,7 +539,7 @@ onBeforeUnmount(() => {
 /* ===== 统一配色/按钮规格，集中定义一次，不在各处散落硬编码 =====
    整块面板只有一层浮起表面：内部列表/行不再另铺底色、不加边框框层，也不做内陷
    黄只标"选中/录入中"，绿只标"已启用"，红只标"删除/清空" */
-.keymap {
+.keymap-wrap {
   /* 统一圆角：按钮与 chip 共用，不在各处各写一个值 */
   --k-radius: var(--radius);
 
@@ -603,8 +606,20 @@ onBeforeUnmount(() => {
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
-  gap: 8px;
   min-height: 0;
+}
+
+/* 面板本体：框外注解由 .keymap__head 承担，这里只画框和内容 */
+.keymap {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: var(--border-panel);
+  border-radius: var(--radius);
+  background: var(--surface-panel);
 }
 
 .keymap__head {
@@ -613,6 +628,8 @@ onBeforeUnmount(() => {
   gap: 12px;
   flex-wrap: wrap;
   flex: none;
+  margin-bottom: 0;
+  padding-bottom: 4px; /* 清空按钮别贴住下面的框线 */
 }
 
 .keymap__switch {
@@ -1030,7 +1047,7 @@ onBeforeUnmount(() => {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(126px, 1fr));
   align-content: start;
-  gap: 8px;
+  gap: 6px;
   overflow-y: auto;
   overflow-x: hidden;
 }
@@ -1038,7 +1055,7 @@ onBeforeUnmount(() => {
 .qitem {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
   min-width: 0;
 }
 
@@ -1078,7 +1095,7 @@ onBeforeUnmount(() => {
 .qbind {
   display: flex;
   flex-wrap: nowrap;
-  gap: 4px;
+  gap: 3px;
   min-width: 0;
   min-height: 18px;
   overflow: hidden;

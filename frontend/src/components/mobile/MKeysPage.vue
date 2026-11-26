@@ -1,10 +1,8 @@
 <template>
   <!-- 手机「按键」页：与桌面右栏同一套 quick 面板（两列大按钮 + 只读绑定 + 键盘开关） -->
   <section class="m-keys">
-    <div class="m-row-card">
-      <header class="m-keys__head">按键触发</header>
-      <KeyMapPanel variant="quick" />
-    </div>
+    <header class="m-keys__head">按键触发</header>
+    <KeyMapPanel variant="quick" />
   </section>
 </template>
 
@@ -20,24 +18,13 @@ import KeyMapPanel from '@/components/keys/KeyMapPanel.vue'
   height: 100%;
 }
 
-.m-keys .m-row-card {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.m-keys .m-row-card > .keymap {
-  flex: 1;
-  min-height: 0;
-}
-
 .m-keys__head {
   flex: none;
-  margin-bottom: 10px;
-  font-size: 14px;
+  min-height: 30px;
+  margin-bottom: 0;
+  font-size: 12px;
   font-weight: 700;
+  letter-spacing: 0.12em;
   color: var(--text-primary);
 }
 </style>

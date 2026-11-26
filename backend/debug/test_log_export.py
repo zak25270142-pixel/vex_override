@@ -15,7 +15,8 @@ import tempfile
 from pathlib import Path
 
 from app.protocol import MenuItem, MonitorItem, MonitorSample
-from app.hub import Hub
+from app.transport_bridge import TransportBridge
+from app.protocol import Proto
 from app.config import CONFIG
 
 MAX_LOG_FRAMES = CONFIG.max_frames  # 配置 JSON 化后常量搬走了
@@ -30,22 +31,22 @@ def mon_entry(index: int, name: str, unit: str = "m") -> MonitorItem:
 
 
 def main() -> None:
-    hub = Hub(port="__none__")
+    proto = TransportBridge(port="__none__").active_proto
     for i, nm in ((0, "左0转速"), (1, "左0电流"), (2, "右0转速")):
-        hub.monitor_table[i] = mon_entry(i, nm, "pct" if "转速" in nm else "A")
-    hub.log_reg.update({0, 1, 2})
-    hub._stamp_ms = 1000
-    hub.start_log()
+        proto.monitor_table[i] = mon_entry(i, nm, "pct" if "转速" in nm else "A")
+    proto.log_reg.update({0, 1, 2})
+    proto._stamp_ms = 1000
+    proto.start_log()
 
     # 按项整段写（到达顺序"乱序"）：先写满 5 拍转速，再回头写电流的前 3 拍。
     # 行定位不能只跟上一行比，否则这里会开成 8 行、两项永不同行。
     for t in (0, 10, 20, 30, 40):
-        hub._record(0, float(t), 3000 + t)
+        proto._record(0, float(t), 3000 + t)
     for t in (0, 10, 20):
-        hub._record(1, 0.5, 3000 + t)
-    hub.end_log()
+        proto._record(1, 0.5, 3000 + t)
+    proto.end_log()
 
-    df = hub.log_frame()
+    df = proto.log_frame()
     assert list(df.columns) == ["左0转速", "左0电流"], df.columns
     assert len(df) == 5, f"应并成 5 行，实际 {len(df)}：\n{df}"
     assert df["左0转速"].tolist() == [0.0, 10.0, 20.0, 30.0, 40.0]
@@ -54,7 +55,7 @@ def main() -> None:
     print("[ok] 同拍合并与到达顺序无关（5 行 / 电流 3 个非空）")
 
     # calc 直接吃对齐好的行：交集 3 点
-    r = hub.calc("左0转速 + 左0电流", agg="mean")
+    r = proto.calc("左0转速 + 左0电流", agg="mean")
     assert r["n"] == 3, r
     assert abs(r["value"] - (0.5 + 10.5 + 20.5) / 3) < 1e-9, r   # 三拍：(0+.5)(10+.5)(20+.5)
     print("[ok] calc 逐点取交集（n=3）")
@@ -69,7 +70,7 @@ def main() -> None:
             ("all",      dict(plot=True, meta=True),            ("png", "csv", "meta")),
         ]
         for tag, kw, expect in combos:
-            res = hub.print_log(str(tmp / tag), **kw)
+            res = proto.print_log(str(tmp / tag), **kw)
             assert set(res["files"]) == set(expect), (tag, res["files"])
             assert res["path"] == str(tmp / tag), res["path"]
             assert res["samples"] == 8, res
@@ -101,7 +102,7 @@ def main() -> None:
 
         for kw in (dict(csv=False), dict(meta=True, csv=False, plot=True)):
             try:
-                hub.print_log(str(tmp / "bad"), **kw)
+                proto.print_log(str(tmp / "bad"), **kw)
                 raise AssertionError("非法组合应报错")
             except ValueError:
                 pass
@@ -113,20 +114,20 @@ def main() -> None:
     # 动机：中途加列要 np.concatenate 整块拷贝，而 _record 跑在 rx 线程上、
     # 100Hz 每帧只有 10ms。实测单次 grow 1.99~2.71 ms（5000 行），头几帧新 index
     # 集中到达时一帧能吃掉 13.5 ms——直接打穿串口接收。所以列只在 start_log 定。
-    hub.monitor_table[7] = mon_entry(7, "晚登记")
-    hub.log_reg.add(7)                      # 记录已 end_log，这里模拟"中途登记"
-    hub.start_log()                          # 新的一段：列集合重算，含 7
-    hub._record(7, 9.0, 5000)
-    hub.log_reg.add(8)                       # 本段开始后才登记
-    hub.monitor_table[8] = mon_entry(8, "更晚")
-    hub._record(8, 1.0, 5010)                # 应被丢掉：本段没这一列
-    hub.end_log()
-    assert "晚登记" in hub.log_frame().columns, hub.log_frame().columns
-    assert "更晚" not in hub.log_frame().columns, "本段开始后新登记的项不该进本段"
+    proto.monitor_table[7] = mon_entry(7, "晚登记")
+    proto.log_reg.add(7)                      # 记录已 end_log，这里模拟"中途登记"
+    proto.start_log()                          # 新的一段：列集合重算，含 7
+    proto._record(7, 9.0, 5000)
+    proto.log_reg.add(8)                       # 本段开始后才登记
+    proto.monitor_table[8] = mon_entry(8, "更晚")
+    proto._record(8, 1.0, 5010)                # 应被丢掉：本段没这一列
+    proto.end_log()
+    assert "晚登记" in proto.log_frame().columns, proto.log_frame().columns
+    assert "更晚" not in proto.log_frame().columns, "本段开始后新登记的项不该进本段"
     print("[ok] 列集合在 start_log 定死（中途新登记不进本段）")
 
     # 空登记集合不能静默建出 0 列矩阵
-    hub3 = Hub(port="__none__")
+    hub3 = TransportBridge(port="__none__").active_proto
     try:
         hub3.start_log()
         raise AssertionError("没登记就 start_log 应报错")
@@ -135,7 +136,7 @@ def main() -> None:
     print("[ok] start_log 前没登记 → 400（不静默记空）")
 
     # 紧凑列宽：只登记高 index 项时列宽 = len(log_reg)，不按 index 直接寻址
-    hub4 = Hub(port="__none__")
+    hub4 = TransportBridge(port="__none__").active_proto
     hub4.monitor_table[200] = mon_entry(200, "高位项")
     hub4.log_reg.add(200)
     hub4._stamp_ms = 0
@@ -147,7 +148,7 @@ def main() -> None:
     print("[ok] 列宽 = len(log_reg) 紧凑（登记 index=200 只占 1 列）")
 
     # 上限：MAX_LOG_FRAMES 满后丢新帧，保留开头那一段
-    hub2 = Hub(port="__none__")
+    hub2 = TransportBridge(port="__none__").active_proto
     hub2.monitor_table[0] = mon_entry(0, "x")
     hub2.log_reg.add(0)
     hub2._stamp_ms = 0

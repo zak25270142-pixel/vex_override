@@ -128,6 +128,52 @@ button.btn-danger:hover:not(:disabled) {
   box-shadow: var(--glow-danger);
 }
 
+/* ===== 骨架操作按钮（订阅挡位同款：半透明底 + 同色描边 + 柔光）=====
+   设备连接/断开、STOP ALL 与单项停车共用；不再各写一套实底按钮 */
+button.wire-btn {
+  font-family: inherit;
+  font-weight: 700;
+  border-radius: var(--radius);
+  transition: background 0.12s, color 0.12s, border-color 0.12s, box-shadow 0.12s, transform 0.08s;
+}
+button.wire-btn:active:not(:disabled) { transform: translateY(1px); }
+
+button.wire-btn--accent {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+}
+button.wire-btn--accent:hover:not(:disabled) {
+  color: #9cedff;
+  background: rgba(79, 224, 255, 0.24);
+  border-color: rgba(79, 224, 255, 0.78);
+  box-shadow: 0 0 18px rgba(79, 224, 255, 0.2);
+}
+button.wire-btn--accent:active:not(:disabled) {
+  color: #7ce6ff;
+  background: rgba(79, 224, 255, 0.18);
+  border-color: rgba(79, 224, 255, 0.62);
+  box-shadow: 0 0 10px rgba(79, 224, 255, 0.09);
+}
+
+button.wire-btn--danger {
+  color: var(--status-danger);
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-border);
+}
+button.wire-btn--danger:hover:not(:disabled) {
+  color: #ff8a79;
+  background: rgba(255, 83, 61, 0.26);
+  border-color: rgba(255, 111, 90, 0.8);
+  box-shadow: 0 0 18px rgba(255, 83, 61, 0.2);
+}
+button.wire-btn--danger:active:not(:disabled) {
+  color: #ff7360;
+  background: rgba(255, 83, 61, 0.2);
+  border-color: rgba(255, 111, 90, 0.64);
+  box-shadow: 0 0 10px rgba(255, 83, 61, 0.09);
+}
+
 /* ===== 滚动条 ===== */
 ::-webkit-scrollbar {
   width: 8px;

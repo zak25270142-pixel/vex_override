@@ -11,19 +11,11 @@
     <!-- 接入方式 -->
     <div
       class="access"
-      :class="accessMode === 'serial' ? 'access--real' : 'access--demo'"
-      title="当前数据接入方式"
+      :class="accessClass"
+      :title="accessTitle"
     >
       <span class="access__dot" />
-      <span class="access__label">{{
-        accessMode === 'demo'
-          ? '演示数据源'
-          : accessMode === 'backend'
-            ? 'PYTHON 后端'
-            : serialSupported
-              ? 'WEB SERIAL 实机'
-              : '串口不可用'
-      }}</span>
+      <span class="access__label">{{ accessLabel }}</span>
     </div>
 
     <div class="status">
@@ -88,11 +80,11 @@
       </button>
       <button
         class="btn"
-        :class="connected ? 'btn--danger' : 'btn--accent'"
-        :disabled="connState === 'connecting' || (accessMode === 'serial' && !serialSupported)"
+        :class="connBtnClass"
+        :disabled="connBtnDisabled"
         @click="toggleConnect"
       >
-        {{ connState === 'connecting' ? '连接中…' : connected ? '断开' : '连接' }}
+        {{ connLabel }}
       </button>
     </div>
   </header>
@@ -107,9 +99,11 @@ import {
   commStats,
   connState,
   connected,
+  backendState,
   desktopView,
   diagOpen,
   pickPort,
+  pollEnabled,
   serialBlockedText,
   serialSupported,
   setAccessMode,
@@ -119,9 +113,46 @@ import {
   statusText,
   toggleConnect,
 } from '@/stores/globle'
+import type { BackendState } from '@/stores/globle'
 import DiagnosticsDialog from '@/components/shell/DiagnosticsDialog.vue'
 import Segmented from '@/components/common/Segmented.vue'
 import logoUrl from '@/assets/hdu-vex-logo.jpg'
+
+const BACKEND_STATE_LABEL: Record<BackendState, string> = {
+  idle: '未尝试',
+  ok: '可达',
+  slow: '较慢',
+  offline: '不可达',
+}
+
+const accessClass = computed(() =>
+  accessMode.value === 'backend'
+    ? `access--backend-${backendState.value}`
+    : accessMode.value === 'demo' ? 'access--demo' : 'access--real',
+)
+const accessLabel = computed(() => {
+  if (accessMode.value === 'backend') return `PYTHON 后端 · ${BACKEND_STATE_LABEL[backendState.value]}`
+  if (accessMode.value === 'demo') return '演示数据源'
+  return serialSupported.value ? 'WEB SERIAL 实机' : '串口不可用'
+})
+const accessTitle = computed(() =>
+  accessMode.value === 'backend'
+    ? `后端 HTTP 轮询：${BACKEND_STATE_LABEL[backendState.value]}（1s 周期查询）`
+    : '当前数据接入方式',
+)
+
+const connLabel = computed(() =>
+  accessMode.value === 'backend'
+    ? pollEnabled.value ? '断开后端' : '连接后端'
+    : connState.value === 'connecting' ? '连接中…' : connected.value ? '断开' : '连接',
+)
+const connBtnClass = computed(() =>
+  (accessMode.value === 'backend' ? pollEnabled.value : connected.value) ? 'btn--danger' : 'btn--accent',
+)
+const connBtnDisabled = computed(() =>
+  accessMode.value !== 'backend' &&
+  (connState.value === 'connecting' || (accessMode.value === 'serial' && !serialSupported.value)),
+)
 
 const ACCESS_MODES = ['serial', 'backend', 'demo'] as const
 const accessOptions = computed(() => [
@@ -311,6 +342,28 @@ function onAutoConnectChange(e: Event): void {
   color: var(--status-success);
   border-color: var(--success-border);
   background: var(--success-soft);
+}
+
+/* 后端可达状态灯：绿=可达 黄=响应慢 红=不可达 灰=未尝试 */
+.access--backend-ok {
+  color: var(--status-success);
+  border-color: var(--success-border);
+  background: var(--success-soft);
+}
+.access--backend-slow {
+  color: var(--status-waiting);
+  border-color: rgba(249, 199, 94, 0.5);
+  background: rgba(249, 199, 94, 0.1);
+}
+.access--backend-offline {
+  color: var(--status-danger);
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+}
+.access--backend-idle {
+  color: var(--text-muted);
+  border-color: var(--border-subtle);
+  background: transparent;
 }
 
 .access__dot {

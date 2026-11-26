@@ -3,6 +3,7 @@
   <section class="view-stage">
     <ViewNav />
     <div class="view-stage__screen">
+      <DevicesView v-show="accessMode === 'backend' && view === 'devices'" />
       <ParamsView v-show="view === 'params'" />
       <ChartView v-show="view === 'chart'" />
       <FieldMap v-show="view === 'map'" />
@@ -19,12 +20,13 @@
 
 <script setup lang="ts">
 import ViewNav from '@/components/shell/ViewNav.vue'
+import DevicesView from '@/components/devices/DevicesView.vue'
 import ParamsView from '@/components/params/ParamsView.vue'
 import ChartView from '@/components/chart/ChartView.vue'
 import FieldMap from '@/components/map/FieldMap.vue'
 import PlaceholderView from '@/components/stage/PlaceholderView.vue'
 import ConfigView from '@/components/config/ConfigView.vue'
-import { view } from '@/stores/globle'
+import { accessMode, view } from '@/stores/globle'
 
 const stroke =
   'stroke="currentColor" stroke-width="1.4" fill="none" stroke-linecap="round" stroke-linejoin="round"'

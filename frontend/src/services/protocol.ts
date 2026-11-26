@@ -12,17 +12,17 @@ import { loadPrefs, MAX_PAYLOAD_CAP } from './persist'
 /** 主控 → 上位机 */
 export enum CmdPost {
   /** 四张目录帧集中在 0~3，与下行目录请求同号 */
-  TunableDirectory = 0,
-  MonitorDirectory = 1,
+  TunableColumn = 0,
+  MonitorColumn = 1,
   /** 动作命令目录：[命令字][tag][名长][名][参数量][字段描述...]，一条命令一帧 */
-  CMDDirectory = 2,
+  CMDColumn = 2,
   /** 按键目录：[index][name_len][name]，一项一帧（name_len 1~16） */
-  KeyDirectory = 3,
+  KeyColumn = 3,
   /** 监控值帧：[payloadlen][time 2B]([index][值])×N */
   MonitorValue = 4,
   /** 通用响应帧：[L][原话cmd][status][附加段][原话payload]，status 固定在 p[2] */
   Response = 5,
-  /** 0xe0~0xef 上位机内部段：帧格式与上行帧一致，下位机可发但当前没必要；这几帧由后端自造、走独立 WS 消息 */
+  /** 0xe0~0xef 前端帧段：后端自造、只发给前端，帧格式与上行帧一致、走独立 WS 消息 */
   Status = 0xe0,
   Alert = 0xe1,
   ChartSuggest = 0xe2,
@@ -41,8 +41,8 @@ export const enum CmdGet {
   RequestTunable = 0,
   RequestMonitor = 1,
   RequestCommand = 2,
-  /** 请求按键目录，payload 同 requestDir：[len][index...]，len=0 全量；与上行 KeyDirectory 同号 */
-  RequestKeyDir = 3,
+  /** 请求按键目录，payload 同 requestColumn：[len][index...]，len=0 全量；与上行 KeyColumn 同号 */
+  RequestKeyColumn = 3,
   /** 订阅改档：[index][tag] */
   Subscribe = 4,
   /** 调参写入：[index][value×8B 定长]，类型查调参表，不足 8B 高位补零。
@@ -165,7 +165,7 @@ export function typeName(type: ValueType): string {
  * 集合改漏了不报错、只会变成假文档；真正的类型约束在 encodeValue8 / formatValue 的
  * 运行时 typeof 判断。
  */
-export interface DirItem {
+export interface ColumnItem {
   index: number
   type: ValueType
   tag: number
@@ -190,7 +190,7 @@ export interface CmdField {
  * 动作命令目录项：index 就是下发时用的命令字（0x80~0x9F）；
  * tag 为位域字节，用 cmdSpec/cmdArgc/cmdHasRange 解读特化类型与参数个数
  */
-export interface CmdDirItem {
+export interface CmdColumnItem {
   index: number
   tag: number
   name: string
@@ -199,11 +199,11 @@ export interface CmdDirItem {
 
 /* 解帧事件：每个事件一个 class；kind 是只读字面量属性，靠它做联合类型收窄。
    与后端 protocol.py 的 RxEvent 子类一一对应，消费方用 e.kind 判别即可。 */
-export class DirectoryEvent {
-  readonly kind = 'directory'
+export class ColumnEvent {
+  readonly kind = 'column'
   constructor(
     readonly table: 'tunable' | 'monitor',
-    readonly item: DirItem,
+    readonly item: ColumnItem,
   ) {}
 }
 
@@ -217,20 +217,20 @@ export class ValueEvent {
   ) {}
 }
 
-export class CmdDirectoryEvent {
-  readonly kind = 'cmdDirectory'
-  constructor(readonly item: CmdDirItem) {}
+export class CmdColumnEvent {
+  readonly kind = 'cmdColumn'
+  constructor(readonly item: CmdColumnItem) {}
 }
 
 /** 一条按键目录项：index 是按键表下标，name 是上位机显示名（UTF-8） */
-export interface KeyDirItem {
+export interface KeyColumnItem {
   index: number
   name: string
 }
 
-export class KeyDirectoryEvent {
-  readonly kind = 'keyDirectory'
-  constructor(readonly item: KeyDirItem) {}
+export class KeyColumnEvent {
+  readonly kind = 'keyColumn'
+  constructor(readonly item: KeyColumnItem) {}
 }
 
 export class ResponseEvent {
@@ -252,10 +252,10 @@ export class PongEvent {
 }
 
 export type RxEvent =
-  | DirectoryEvent
+  | ColumnEvent
   | ValueEvent
-  | CmdDirectoryEvent
-  | KeyDirectoryEvent
+  | CmdColumnEvent
+  | KeyColumnEvent
   | ResponseEvent
   | PongEvent
 
@@ -505,42 +505,44 @@ export function buildFrame(cmd: CmdGet | number, payload: number[] = []): Uint8A
   return frame
 }
 
-/* ===== 上位机内部段 0xe0~0xef：Cmd 编号已并入 CmdPost =====
+/* ===== 前端帧段 0xe0~0xef：Cmd 编号已并入 CmdPost =====
    后端自己造的帧、不下发主控；作为独立 WS 二进制消息发送，
    前端 onmessage 按 Cmd 先截下来，不进 FrameParser。 */
 
-/** 与后端 protocol.py 同名同值；uiStatus 帧 payload 的 state 字段。 */
-export enum UiState {
-  Connecting = 0,
-  Connected = 1,
-  Error = 2,
+/** E0 状态帧 payload 的 state：与后端 Status 五态原样对齐（0~4），显示归一由前端自己做。 */
+export enum FrontendState {
+  Offline = 0,
+  Connecting = 1,
+  Connected = 2,
+  Reconnecting = 3,
+  Error = 4,
 }
 
 /** 曲线建议帧组数/每组上限：与后端 config.json 的 max_groups/max_items 同名同值，改配置须同步此处。 */
-export const UI_SUGGEST_MAX_GROUPS = 4
-export const UI_SUGGEST_MAX_ITEMS = 4
+export const SUGGEST_MAX_GROUPS = 4
+export const SUGGEST_MAX_ITEMS = 4
 
-export type UiFrame =
-  | { kind: 'uiStatus'; state: number }
-  | { kind: 'uiAlert'; cmd: number }
-  | { kind: 'uiSuggest'; groups: number[][]; source: string; note: string }
+export type FrontendFrame =
+  | { kind: 'frontendStatus'; state: number }
+  | { kind: 'frontendAlert'; cmd: number }
+  | { kind: 'frontendSuggest'; groups: number[][]; source: string; note: string }
 
 /** 解一帧上位机内部段；校验 XOR，坏帧或非本段返回 null。文案一律由前端造。 */
-export function decodeUiFrame(d: Uint8Array): UiFrame | null {
+export function decodeFrontendFrame(d: Uint8Array): FrontendFrame | null {
   if (d.length < 5 || d[0] !== loadPrefs().frameHead || (d[1]! & 0xf0) !== 0xe0) return null
   let xor = 0
   for (let i = 1; i < d.length - 1; i++) xor ^= d[i]!
   if (xor !== d[d.length - 1]) return null
   const p = d.subarray(2, d.length - 1)
   const dec = new TextDecoder('utf-8')
-  if (d[1] === CmdPost.Status && p.length >= 2) return { kind: 'uiStatus', state: p[0]! }
-  if (d[1] === CmdPost.Alert && p.length >= 2) return { kind: 'uiAlert', cmd: p[0]! }
+  if (d[1] === CmdPost.Status && p.length >= 2) return { kind: 'frontendStatus', state: p[0]! }
+  if (d[1] === CmdPost.Alert && p.length >= 2) return { kind: 'frontendAlert', cmd: p[0]! }
   if (d[1] === CmdPost.ChartSuggest) {
     const groups: number[][] = []
     let off = 0
-    for (let ch = 0; ch < UI_SUGGEST_MAX_GROUPS; ch++) {
+    for (let ch = 0; ch < SUGGEST_MAX_GROUPS; ch++) {
       const n = p[off++] ?? 0
-      if (n > UI_SUGGEST_MAX_ITEMS || off + n > p.length) return null
+      if (n > SUGGEST_MAX_ITEMS || off + n > p.length) return null
       groups.push(Array.from(p.subarray(off, off + n)))
       off += n
     }
@@ -554,25 +556,25 @@ export function decodeUiFrame(d: Uint8Array): UiFrame | null {
       const nl = ex[1 + sl] ?? 0
       note = dec.decode(ex.subarray(2 + sl, 2 + sl + nl))
     }
-    return { kind: 'uiSuggest', groups, source, note }
+    return { kind: 'frontendSuggest', groups, source, note }
   }
   return null
 }
 
 /** 目录请求帧：[len 1B][index...]；len=0 全量，非0=只补发这些下标。
     补发由后端算缺失项后发起（不清已收目录）；直连串口模式同理。 */
-function requestDir(cmd: number, indices?: number[]): Uint8Array {
+function requestColumn(cmd: number, indices?: number[]): Uint8Array {
   const idx = indices ?? []
   return buildFrame(cmd, [idx.length & 0xff, ...idx.map((i) => i & 0xff)])
 }
 
 /** 请求调参目录（indices 省略/空=全量） */
 export function requestTunable(indices?: number[]): Uint8Array {
-  return requestDir(CmdGet.RequestTunable, indices)
+  return requestColumn(CmdGet.RequestTunable, indices)
 }
 /** 请求监控目录（indices 语义同 requestTunable） */
 export function requestMonitor(indices?: number[]): Uint8Array {
-  return requestDir(CmdGet.RequestMonitor, indices)
+  return requestColumn(CmdGet.RequestMonitor, indices)
 }
 /**
  * 改订阅档位；index=0xff 对全部生效。
@@ -591,13 +593,13 @@ export function ping(): Uint8Array {
 export function setTunable(index: number, type: ValueType, value: any): Uint8Array {
   return buildFrame(CmdGet.SetTunable, [index, ...encodeValue8(type, value)])
 }
-/** 请求动作命令目录（主控分批回 CMDDirectory；indices 语义同 requestTunable） */
+/** 请求动作命令目录（主控分批回 CMDColumn；indices 语义同 requestTunable） */
 export function requestCommand(indices?: number[]): Uint8Array {
-  return requestDir(CmdGet.RequestCommand, indices)
+  return requestColumn(CmdGet.RequestCommand, indices)
 }
 /** 请求按键目录（indices 语义同 requestTunable） */
-export function requestKeyDir(indices?: number[]): Uint8Array {
-  return requestDir(CmdGet.RequestKeyDir, indices)
+export function requestKeyColumn(indices?: number[]): Uint8Array {
+  return requestColumn(CmdGet.RequestKeyColumn, indices)
 }
 /**
  * 动作命令下发帧：Cmd 就是命令字本身（0x80~0x9F，不是 CmdGet 段），
@@ -605,7 +607,7 @@ export function requestKeyDir(indices?: number[]): Uint8Array {
  * 固件回 Response 帧确认（OK/忙拒绝），补发逻辑在后端待确认表；
  * 相对量命令（原地转向/直行/局部移动）重复执行会累计，重发窗口见协议注释。
  */
-export function commandSend(item: CmdDirItem, values: any[]): Uint8Array {
+export function commandSend(item: CmdColumnItem, values: any[]): Uint8Array {
   const payload: number[] = []
   item.fields.forEach((f, i) => {
     payload.push(...encodeValue(f.type, values[i] ?? 0))
@@ -633,7 +635,7 @@ const enum RxState {
  *   [index][type][tag][名长][名][单位长][单位][值]
  * 单位长字节还没收到时返回 -1（继续等），收齐后算出总长。
  */
-function dirLen(p: Uint8Array, len: number): number {
+function columnLen(p: Uint8Array, len: number): number {
   if (len < 4) return -1
   const nameLen = p[3]!
   const unitLenAt = 4 + nameLen // 单位长字节的位置
@@ -648,7 +650,7 @@ function dirLen(p: Uint8Array, len: number): number {
  * 由下位机给长度是因为：min/max 按字段类型定宽后，长度要按各字段 valueSize 累加，
  * 上位机再实现一遍这套走查既啰嗦又容易与下位机不一致。
  */
-function cmdDirLen(p: Uint8Array, len: number): number {
+function cmdColumnLen(p: Uint8Array, len: number): number {
   if (len < 2) return -1 // 长度前缀还没收齐
   return 2 + (p[0]! | (p[1]! << 8))
 }
@@ -657,7 +659,7 @@ function cmdDirLen(p: Uint8Array, len: number): number {
  * 按键目录帧的 payload 总长：[index][name_len][name]，name_len 1~16。
  * 收够 2B 即可定长；name_len 非法返回 -2（调用方回找帧头），还不够返回 -1。
  */
-function keyDirLen(p: Uint8Array, len: number): number {
+function keyColumnLen(p: Uint8Array, len: number): number {
   if (len < 2) return -1
   const nameLen = p[1]!
   if (nameLen === 0 || nameLen > 16) return -2
@@ -756,17 +758,17 @@ export class FrameParser {
               } else {
                 this.expect = 1 + this.payload[0]!
               }
-            } else if (this.cmd === CmdPost.KeyDirectory) {
-              // 按键目录：[index][name_len][name]，收够 2B 即定长；必须在 dirLen 兜底之前判定
-              const total = keyDirLen(this.payload, this.len)
+            } else if (this.cmd === CmdPost.KeyColumn) {
+              // 按键目录：[index][name_len][name]，收够 2B 即定长；必须在 columnLen 兜底之前判定
+              const total = keyColumnLen(this.payload, this.len)
               if (total === -2) {
                 this.state = RxState.WaitHead
               } else if (total >= 0) {
                 this.expect = total
               }
-            } else if (this.cmd === CmdPost.CMDDirectory) {
+            } else if (this.cmd === CmdPost.CMDColumn) {
               // 命令目录：payload 头 2B 就是内容长度，收够 2B 即定长
-              const total = cmdDirLen(this.payload, this.len)
+              const total = cmdColumnLen(this.payload, this.len)
               if (total >= 0) this.expect = total
             } else if (this.cmd === CmdPost.Response) {
               // 响应帧 [L][原话cmd][status][附加段][原话payload]：
@@ -778,7 +780,7 @@ export class FrameParser {
               }
             } else {
               // 目录帧：沿 名长→名→单位长 走查才能算出总长
-              const total = dirLen(this.payload, this.len)
+              const total = columnLen(this.payload, this.len)
               if (total >= 0) this.expect = total
             }
           }
@@ -801,8 +803,8 @@ export class FrameParser {
   private dispatch(onEvent: (e: RxEvent) => void): void {
     const p = this.payload
     switch (this.cmd) {
-      case CmdPost.TunableDirectory:
-      case CmdPost.MonitorDirectory: {
+      case CmdPost.TunableColumn:
+      case CmdPost.MonitorColumn: {
         // [index][type][tag][名字长度][名字UTF-8][单位长度][单位UTF-8][值]
         if (this.len < 4) return
         const index = p[0]!
@@ -819,8 +821,8 @@ export class FrameParser {
         const unit = decoder.decode(p.subarray(unitLenAt + 1, valueAt))
         const value = decodeValue(new DataView(p.buffer, p.byteOffset + valueAt), 0, type)
         onEvent(
-          new DirectoryEvent(
-            this.cmd === CmdPost.TunableDirectory ? 'tunable' : 'monitor',
+          new ColumnEvent(
+            this.cmd === CmdPost.TunableColumn ? 'tunable' : 'monitor',
             { index, type, tag, name, unit, value },
           ),
         )
@@ -842,17 +844,17 @@ export class FrameParser {
         }
         break
       }
-      case CmdPost.KeyDirectory: {
+      case CmdPost.KeyColumn: {
         // [index][name_len][name]
         if (this.len < 2) return
         const index = p[0]!
         const nameLen = p[1]!
         if (nameLen === 0 || nameLen > 16 || this.len < 2 + nameLen) return
         const name = new TextDecoder('utf-8').decode(p.subarray(2, 2 + nameLen))
-        onEvent(new KeyDirectoryEvent({ index, name }))
+        onEvent(new KeyColumnEvent({ index, name }))
         break
       }
-      case CmdPost.CMDDirectory: {
+      case CmdPost.CMDColumn: {
         // [内容长度2B][命令字][tag][名长][名][参数量]([类型][字段名长][字段名])×N[bit7=1时:(min,max)×N]
         if (this.len < 5) return
         let off = 2 // 跳过 payload 头的 2B 内容长度
@@ -889,7 +891,7 @@ export class FrameParser {
             off += 2 * sz
           }
         }
-        onEvent(new CmdDirectoryEvent({ index, tag, name, fields }))
+        onEvent(new CmdColumnEvent({ index, tag, name, fields }))
         break
       }
       case CmdPost.Response: {

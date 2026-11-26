@@ -71,7 +71,7 @@ import {
   cmdSpec,
   typeName,
   type CmdField,
-  type CmdDirItem,
+  type CmdColumnItem,
 } from '@/services/protocol'
 import { commandMap, connected, sendCommand } from '@/stores/globle'
 import MBottomSheet from './MBottomSheet.vue'
@@ -90,7 +90,7 @@ const commands = computed(() =>
     .map((k) => commandMap[k]!)
     .filter((c) => cmdSpec(c.tag) !== CmdSpec.Stop),
 )
-const sel = computed<CmdDirItem | undefined>(() =>
+const sel = computed<CmdColumnItem | undefined>(() =>
   selected.value >= 0 ? commandMap[selected.value] : undefined,
 )
 

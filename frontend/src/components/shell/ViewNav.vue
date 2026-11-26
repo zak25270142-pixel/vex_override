@@ -3,7 +3,7 @@
   <nav class="view-nav">
     <div class="view-nav__tabs">
       <button
-        v-for="tab in TABS"
+        v-for="tab in visibleTabs"
         :key="tab.id"
         class="view-nav__item"
         :class="{ 'view-nav__item--active': view === tab.id }"
@@ -34,7 +34,8 @@
 </template>
 
 <script setup lang="ts">
-import { view, connected, refreshAll, batteryLevel } from '@/stores/globle'
+import { computed } from 'vue'
+import { accessMode, view, connected, refreshAll, batteryLevel } from '@/stores/globle'
 import type { WorkView } from '@/config/workspace'
 import BatteryBadge from '@/components/common/BatteryBadge.vue'
 
@@ -49,6 +50,11 @@ const stroke =
 const REFRESH_ICON = `<svg viewBox="0 0 24 24" width="17" height="17" ${stroke}><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>`
 
 const TABS: TabDef[] = [
+  {
+    id: 'devices',
+    label: '设备',
+    icon: `<svg viewBox="0 0 24 24" width="19" height="19" ${stroke}><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 7h8M8 11h8M8 15h4"/></svg>`,
+  },
   {
     id: 'params',
     label: '参数表',
@@ -75,6 +81,10 @@ const TABS: TabDef[] = [
     icon: `<svg viewBox="0 0 24 24" width="19" height="19" ${stroke}><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.09a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
   },
 ]
+
+const visibleTabs = computed(() =>
+  accessMode.value === 'backend' ? TABS : TABS.filter((t) => t.id !== 'devices'),
+)
 </script>
 
 <style scoped>

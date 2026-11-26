@@ -39,7 +39,7 @@
             <span>解析成帧</span><b :class="{ bad: s.rxBytes > 0 && s.frames === 0 }">{{ s.frames }}</b>
           </div>
           <div class="counter">
-            <span>目录帧</span><b>{{ s.dirFrames }}</b>
+            <span>目录帧</span><b>{{ s.columnFrames }}</b>
           </div>
           <div class="counter">
             <span>监控值帧</span><b>{{ s.valueFrames }}</b>
@@ -134,7 +134,7 @@ const verdict = computed(() => {
       lines: ['数据长度对不上协议，多半也是固件与前端版本不匹配；请确认固件已更新到最新版。'],
     }
   }
-  if (s.dirFrames === 0) {
+  if (s.columnFrames === 0) {
     return {
       level: 'warn',
       title: '链路正常，已能收到数据帧，但还没有目录帧',

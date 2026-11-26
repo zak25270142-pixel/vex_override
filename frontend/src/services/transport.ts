@@ -23,17 +23,17 @@ export interface ChartSuggestion {
 }
 
 /**
- * 目录完整性：前端从透传的目录帧与 Response 自算，连上后端时从 HTTP GET /api/dirs 取初值。
+ * 目录完整性：前端从透传的目录帧与 Response 自算，连上后端时从 GET /api/status/{device}/columns 取初值。
  * 键是四张目录表；expected 是下位机 Response 帧登记的总项数，null 表示还没收到过，
  * 此时只能报已收数量，不能声称总数。
  */
-export type DirTable = 'tunable' | 'monitor' | 'cmd' | 'key'
-export interface DirStat {
+export type ColumnTable = 'tunable' | 'monitor' | 'cmd' | 'key'
+export interface ColumnStat {
   expected: number | null
   received: number
   complete: boolean
 }
-export type DirStats = Record<DirTable, DirStat>
+export type ColumnStats = Record<ColumnTable, ColumnStat>
 
 export interface TransportCallbacks {
   /** 连接状态变化（含人类可读的说明文本） */

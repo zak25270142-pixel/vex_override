@@ -95,8 +95,8 @@ class VexScript:
     # ---------- 连接 / 目录 ----------
 
     def status(self) -> dict:
-        """后端状态快照（连接/表项数/记录状态等），与 /api/status 同结构。"""
-        return self._get("/api/status")
+        """当前脚本设备的运行态（连接/传输/abort），对应 /api/status/active。"""
+        return self._get("/api/status/active")
 
     def wait_connected(self, timeout: float = 10.0) -> bool:
         """轮询等后端连上下位机。
@@ -118,7 +118,7 @@ class VexScript:
         """等到监控表或命令表到位。"""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            s = self.status()
+            s = self._get("/api/status/active/columns")
             if s.get("monitor_count", 0) > 0 or s.get("cmd_count", 0) > 0:
                 return True
             time.sleep(0.2)
@@ -206,7 +206,7 @@ class VexScript:
         fast 只在 type 含 "push" 时有意义：不传就跟随 on（订阅即高速、取消即低速）。
         所以默认的 sub(x)（type="both"）本身就是高速推送，能直接拿到 100Hz；
         type="log" 分支不看 fast，登记时若该项还不是高速会自动补一次提升。
-        （旧注释说"走 both 会掉到 80ms"是错的，与 hub.py 的实现不符，已更正。）
+        （旧注释说"走 both 会掉到 80ms"是错的，与 protocol.py 的实现不符，已更正。）
         """
         return self._post(
             "/api/sub",
@@ -217,7 +217,7 @@ class VexScript:
         """退订/取消登记（取消 log 登记不会顺带关下位机推送，以免影响上位机）。
 
         为什么"取消 log 不动推送"：脚本跑完不该把上位机正在看的曲线也关掉。
-        这也是订阅按来源（script / ui:xxx）分开记的价值。
+        这也是订阅按来源（script / frontend:xxx）分开记的价值。
 
         脚本退出前若曾 sub("push"/"both") 应显式 unsub，否则后端仍保留 script 订阅意图；
         嫌麻烦可在 finally 里调 clear_script_subs() 一键清掉。
@@ -245,10 +245,10 @@ class VexScript:
 
     def refresh_tables(self) -> dict:
         """清空后端目录缓存并重新向车拉四张表（怀疑缓存过期/半表时用）。"""
-        return self._post("/api/dirs/refresh")
+        return self._post("/api/columns/refresh")
 
     def clear_script_subs(self) -> dict:
-        """脚本进程结束前调用：清掉 script 侧全部订阅意图，不影响各 UI 客户端。"""
+        """脚本进程结束前调用：清掉 script 侧全部订阅意图，不影响各 前端 客户端。"""
         return self._post("/api/sub/clear_script")
 
     # ---------- 命令 ----------
@@ -492,7 +492,7 @@ class BackendLink:
         }
         # 电机别名（L2 → 左2转速 之类）不在这里建：后端不认识任何命名约定，
         # 只认实车目录里的中文名或 index。需要别名的脚本在脚本侧自己维护。
-        print(f"[dir] 监控项 {len(self.monitor_table)}，调参项 {len(self.tunable_table)}")
+        print(f"[column] 监控项 {len(self.monitor_table)}，调参项 {len(self.tunable_table)}")
 
     def resolve(self, names) -> list[int]:
         """中文名或 index 统一解析成 index；名字不认识就跳过并提醒。"""

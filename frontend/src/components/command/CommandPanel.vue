@@ -5,10 +5,10 @@
       <span class="cmd-panel__title">任务下发</span>
       <span
         class="cmd-panel__count"
-        :class="{ 'cmd-panel__count--warn': dirView.warn }"
-        :title="dirView.warn ? '命令目录项数与下位机登记不一致，可点导航栏「刷新」重拉' : ''"
+        :class="{ 'cmd-panel__count--warn': columnView.warn }"
+        :title="columnView.warn ? '命令目录项数与下位机登记不一致，可点导航栏「刷新」重拉' : ''"
       >
-        {{ dirView.text || `${commands.length} 条` }}
+        {{ columnView.text || `${commands.length} 条` }}
       </span>
     </div>
 
@@ -92,10 +92,10 @@ import {
   CmdSpec,
   type CmdField,
 } from '@/services/protocol'
-import { commandMap, connected, dirStatusView, sendCommand } from '@/stores/globle'
+import { commandMap, connected, columnStatusView, sendCommand } from '@/stores/globle'
 
 /** 命令目录完整性（后端 cmd 表）：项数与缺失状态 */
-const dirView = computed(() => dirStatusView('cmd'))
+const columnView = computed(() => columnStatusView('cmd'))
 
 /** 命令按命令字升序排列（注册表下发顺序可能乱）；停车是特化命令，不走表单，见底部停车按钮 */
 const commands = computed(() =>

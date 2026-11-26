@@ -76,6 +76,7 @@ import {
   rightWidthPct,
   setAccessMode,
   setDemoMode,
+  autoLink,
   RIGHT_WIDTH_MAX,
   RIGHT_WIDTH_MIN,
 } from '@/stores/globle'
@@ -135,7 +136,7 @@ async function startup(): Promise<void> {
   // 手机没有 Web Serial：持久化若落在「实机」档，归一到后端，
   // 否则点「连接」会走进选口分支（选不了口）而连不上
   if (isMobileView.value && accessMode.value === 'serial') await setAccessMode('backend')
-  if (autoConnect.value) await serialClient.autoConnect(baud)
+  if (autoConnect.value) autoLink()
 }
 
 function onBeforeUnload() {

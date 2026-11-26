@@ -23,7 +23,7 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
-import { tagFast, tagSubscribed, type DirItem } from '@/services/protocol'
+import { tagFast, tagSubscribed, type ColumnItem } from '@/services/protocol'
 import {
   connected,
   formatValueCompact,
@@ -38,18 +38,18 @@ const rows = computed(() =>
   Object.values(monitorMap).sort((a, b) => a.index - b.index),
 )
 
-function liveText(it: DirItem): string {
+function liveText(it: ColumnItem): string {
   const v = monitorLatest[it.index] ?? it.value
   return formatValueCompact(it, v)
 }
 
 // 0=未订 1=低速 2=高速
-function subState(it: DirItem): number {
+function subState(it: ColumnItem): number {
   if (!tagSubscribed(it.tag)) return 0
   return tagFast(it.tag) ? 2 : 1
 }
 
-async function setSubState(it: DirItem, s: number): Promise<void> {
+async function setSubState(it: ColumnItem, s: number): Promise<void> {
   if (s === 0) await setSubscription(it.index, false, false)
   else await setSubscription(it.index, true, s === 2)
 }

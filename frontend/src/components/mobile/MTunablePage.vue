@@ -66,7 +66,7 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { ValueType, typeName, valueSize, type DirItem } from '@/services/protocol'
+import { ValueType, typeName, valueSize, type ColumnItem } from '@/services/protocol'
 import {
   connected,
   formatValueCompact,
@@ -81,7 +81,7 @@ const rows = computed(() =>
 )
 
 const show = ref(false)
-const sel = ref<DirItem | null>(null)
+const sel = ref<ColumnItem | null>(null)
 const draftText = ref('')
 const draftCheck = ref(false)
 
@@ -100,7 +100,7 @@ watch(show, (on) => {
   else draftText.value = String(v)
 })
 
-function open(it: DirItem): void {
+function open(it: ColumnItem): void {
   sel.value = it
   show.value = true
 }

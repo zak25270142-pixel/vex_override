@@ -9,10 +9,13 @@
        - 未连接 → 禁用（不是隐藏，让"现在能不能停"一眼可见）
        - 直发无参、不过确认（急停不该有二次确认）
        多条停车命令时并排渲染，各自截断不溢出 -->
+  <button class="m-topbar__stop wire-btn wire-btn--danger" title="紧急停车 + 清脚本" :disabled="!connected" @click="onStopAll">
+    STOP ALL
+  </button>
   <button
     v-for="c in stopCmds"
     :key="c.index"
-    class="m-topbar__stop"
+    class="m-topbar__stop wire-btn wire-btn--danger"
     :title="c.name"
     :disabled="!connected"
     @click="onStop(c)"
@@ -22,13 +25,18 @@
 </template>
 
 <script setup lang="ts">
-import { connected, sendCommand, stopCmds } from '@/stores/globle'
-import type { CmdDirItem } from '@/services/protocol'
+import { connected, sendCommand, stopAll, stopCmds } from '@/stores/globle'
+import type { CmdColumnItem } from '@/services/protocol'
 
-/** 一键停车：直发对应停车特化命令（无参），不依赖任何页面的选中项 */
-async function onStop(cmd: CmdDirItem): Promise<void> {
+/** 单项停车：直发对应停车特化命令（无参），不依赖任何页面的选中项 */
+async function onStop(cmd: CmdColumnItem): Promise<void> {
   if (!connected.value) return
   await sendCommand(cmd.index, [])
+}
+
+/** STOP ALL：紧急全停（后端模式含清脚本），与单项停车分级 */
+async function onStopAll(): Promise<void> {
+  await stopAll()
 }
 </script>
 
@@ -36,41 +44,13 @@ async function onStop(cmd: CmdDirItem): Promise<void> {
 .m-topbar__stop {
   flex: none;
   width: 76px; /* 定宽：横滑行内每个按键等宽 */
-  height: 30px;
+  height: 28px;
   padding: 0 8px;
-  font-size: 13px;
-  font-family: inherit;
-  font-weight: 700;
+  font-size: 12.5px;
   letter-spacing: 1px;
-  color: #fff;
-  background: var(--status-danger);
-  border: none;
-  border-radius: 8px;
-  cursor: pointer;
-  box-shadow: var(--glow-danger, none);
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
-.m-topbar__stop:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-  box-shadow: none;
-}
-/* 覆盖全局 button:hover/focus 的蓝色（--surface-hover 是半透明青），
-   否则移动端点击后 :hover 会粘住、按钮停在蓝底上不恢复；桌面端悬停也保持红底 */
-.m-topbar__stop:hover:not(:disabled),
-.m-topbar__stop:focus,
-.m-topbar__stop:focus-visible {
-  background: var(--status-danger);
-  border-color: var(--danger-border);
-  color: #fff;
-  box-shadow: var(--glow-danger);
-  outline: none;
-}
-/* 急停没有二次确认，按下必须给一次明确的触达反馈 */
-.m-topbar__stop:not(:disabled):active {
-  background: var(--danger-deep);
-  transform: translateY(1px);
-}
 </style>
+

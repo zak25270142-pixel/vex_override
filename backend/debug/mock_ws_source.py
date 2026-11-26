@@ -1,4 +1,4 @@
-"""WS 假固件数据源：独立进程，主动连后端的 WS 设备链路（默认 8889），冒充一台真 V5。
+"""WS 假固件数据源：独立进程，主动连后端的 WS 设备链路（默认取 config.json 的 ws_bind_port），冒充一台真 V5。
 
 用法（先起后端，再起本进程；后端三探测会自动选走 WS）：
     .\\.venv\\Scripts\\python -m uvicorn app.main:app --port 8000
@@ -6,7 +6,7 @@
     .\\.venv\\Scripts\\python -m debug.mock_ws_source ws://127.0.0.1:8889 30
 
 帧就是后端与固件之间那套 A5|Cmd|Payload|XOR 二进制协议，装进 WS 二进制消息。
-后端每次 send 只发一帧（Hub 的 tx 队列逐帧出队），所以这里把一条消息当一帧解；
+后端每次 send 只发一帧（Proto 的 tx 队列逐帧出队），所以这里把一条消息当一帧解；
 若以后后端改成一消息多帧，这里要换成按帧头扫描的拆帧逻辑（见 udp_fake_device）。
 
 设备侧逻辑全部复用 debug/mock_v5.py 的 _MockV5Core：四张目录、订阅回执、
@@ -25,7 +25,7 @@ from app.config import CONFIG
 from app.protocol import build_frame
 from debug.mock_v5 import _MockV5Core
 
-URL = sys.argv[1] if len(sys.argv) > 1 else "ws://127.0.0.1:8889"
+URL = sys.argv[1] if len(sys.argv) > 1 else f"ws://127.0.0.1:{CONFIG.ws_bind_port}"
 RUN_S = float(sys.argv[2]) if len(sys.argv) > 2 else 0.0  # 0 = 一直跑
 
 MIN_FRAME_LEN = 3

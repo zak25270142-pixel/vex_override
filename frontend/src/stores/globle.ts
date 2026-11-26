@@ -4,7 +4,7 @@
  */
 import { computed, reactive, ref, watch } from 'vue'
 import { serialClient, type AccessMode } from '@/services/serialClient'
-import { currentWsUrl, fetchDirStatus, normalizeBackendUrl, shortBackendUrl } from '@/services/wsTransport'
+import { apiBaseOf, currentWsUrl, fetchColumnStatus, normalizeBackendUrl, postApi, setDeviceTarget, shortBackendUrl } from '@/services/wsTransport'
 import {
   loadPrefs,
   savePrefs,
@@ -27,7 +27,7 @@ import {
   subscribe,
   setTunable,
   requestCommand,
-  requestKeyDir,
+  requestKeyColumn,
   commandSend,
   buildFrame,
   ping,
@@ -41,14 +41,14 @@ import {
   getLow,
   RespStatus,
   RESP_ERR_NAMES_ZH,
-  type DirItem,
-  type CmdDirItem,
-  type KeyDirItem,
+  type ColumnItem,
+  type CmdColumnItem,
+  type KeyColumnItem,
   type RxEvent,
   BAUD_CDC,
 } from '@/services/protocol'
 import { CHANNELS, FAST_PERIOD, PLOT_WINDOW_S, TRACE_BUF_CAP } from '@/config/workspace'
-import type { ChartSuggestion, DirStats, DirTable } from '@/services/transport'
+import type { ChartSuggestion, ColumnStats, ColumnTable } from '@/services/transport'
 import type { WorkView } from '@/config/workspace'
 
 /* ===== 连接 ===== */
@@ -107,7 +107,7 @@ export const commStats = reactive({
   badChecksum: 0,
   unknownCmd: 0,
   overflow: 0,
-  dirFrames: 0, // 其中目录帧条数
+  columnFrames: 0, // 其中目录帧条数
   valueFrames: 0, // 其中监控值帧条数
 })
 export const commLog = ref<DiagLog[]>([])
@@ -159,7 +159,7 @@ export function clearDiag(): void {
   commStats.badChecksum = 0
   commStats.unknownCmd = 0
   commStats.overflow = 0
-  commStats.dirFrames = 0
+  commStats.columnFrames = 0
   commStats.valueFrames = 0
   parser.clearStats()
 }
@@ -200,7 +200,7 @@ const BUILTIN_CMD_NAMES: Record<number, string> = {
   [CmdGet.RequestTunable]: '请求调参目录',
   [CmdGet.RequestMonitor]: '请求监控目录',
   [CmdGet.RequestCommand]: '请求命令目录',
-  [CmdGet.RequestKeyDir]: '请求按键目录',
+  [CmdGet.RequestKeyColumn]: '请求按键目录',
   [CmdGet.Subscribe]: '订阅监控项',
   [CmdGet.SetTunable]: '写调参项',
   [CmdGet.KeyEvent]: '按键事件',
@@ -335,22 +335,22 @@ function startPing(): void {
 }
 
 /* ===== 两张参数目录（key=下位机数组下标 index） ===== */
-export const tunableMap = reactive<Record<number, DirItem>>({})
-export const monitorMap = reactive<Record<number, DirItem>>({})
+export const tunableMap = reactive<Record<number, ColumnItem>>({})
+export const monitorMap = reactive<Record<number, ColumnItem>>({})
 
 /** 监控项 index → 中文名。曲线建议帧只传 index，名字前端查目录表重建。 */
 export function monitorName(index: number): string {
   return monitorMap[index]?.name ?? String(index)
 }
 /** 动作命令目录（key=命令字 0x80~0x9F），右侧下发表单按它渲染 */
-export const commandMap = reactive<Record<number, CmdDirItem>>({})
+export const commandMap = reactive<Record<number, CmdColumnItem>>({})
 /** 按键目录（key=按键表 index）。S1 只做存储，按键配置 UI 留到 S2 */
-export const keyMap = reactive<Record<number, KeyDirItem>>({})
+export const keyMap = reactive<Record<number, KeyColumnItem>>({})
 
-/* ===== 目录完整性：前端自算，后端模式连上时从 GET /api/dirs 取初值 =====
+/* ===== 目录完整性：前端自算，后端模式连上时从 GET /api/status/{device}/columns 取初值 =====
    键为 tunable/monitor/cmd/key。expected=下位机登记的总项数（null=还没收到过），
    received=已收到的目录项数，complete=两者是否相等。只报数量，不推断缺了哪个 index。 */
-export const dirStatus = reactive<DirStats>({
+export const columnStatus = reactive<ColumnStats>({
   tunable: { expected: null, received: 0, complete: false },
   monitor: { expected: null, received: 0, complete: false },
   cmd: { expected: null, received: 0, complete: false },
@@ -358,28 +358,28 @@ export const dirStatus = reactive<DirStats>({
 })
 
 /** 目录请求命令字 → 对外表名；Response OK 的 reason[0] 是本轮总项数。 */
-const DIR_BY_REQ: Record<number, DirTable> = {
+const COLUMN_BY_REQ: Record<number, ColumnTable> = {
   [CmdGet.RequestTunable]: 'tunable',
   [CmdGet.RequestMonitor]: 'monitor',
   [CmdGet.RequestCommand]: 'cmd',
-  [CmdGet.RequestKeyDir]: 'key',
+  [CmdGet.RequestKeyColumn]: 'key',
 }
 
 /** 完整性不再由后端推：从透传的目录帧（4 张表长度）与 Response OK 自算。 */
-function refreshDirStatus(): void {
-  const counts: Record<DirTable, number> = {
+function refreshColumnStatus(): void {
+  const counts: Record<ColumnTable, number> = {
     tunable: Object.keys(tunableMap).length,
     monitor: Object.keys(monitorMap).length,
     cmd: Object.keys(commandMap).length,
     key: Object.keys(keyMap).length,
   }
-  for (const t of Object.keys(counts) as DirTable[]) {
-    dirStatus[t].received = counts[t]
-    dirStatus[t].complete = dirStatus[t].expected !== null && counts[t] === dirStatus[t].expected
+  for (const t of Object.keys(counts) as ColumnTable[]) {
+    columnStatus[t].received = counts[t]
+    columnStatus[t].complete = columnStatus[t].expected !== null && counts[t] === columnStatus[t].expected
   }
 }
 
-export interface DirStatusView {
+export interface ColumnStatusView {
   text: string
   /** 数量对不上：用黄色轻提示（不是错误，不弹窗） */
   warn: boolean
@@ -387,19 +387,19 @@ export interface DirStatusView {
 
 /** 目录完整性文案：总数未知→只报已收；齐了→「共 N 项」；缺项→「已收/总数」。
     完全没数据（未连后端）返回空串，调用方据此回落到本地行数或整条隐藏 */
-export function dirStatusView(table: DirTable): DirStatusView {
-  const s = dirStatus[table]
+export function columnStatusView(table: ColumnTable): ColumnStatusView {
+  const s = columnStatus[table]
   if (s.expected === null) return { text: s.received > 0 ? `已收 ${s.received} 项` : '', warn: false }
   if (s.complete) return { text: `共 ${s.expected} 项`, warn: false }
   return { text: `${s.received}/${s.expected} 项`, warn: true }
 }
 
 /** 断开时清空：完整性只属于后端会话，留着会在切到串口/演示模式后假装是当前目录的状态 */
-function clearDirStatus(): void {
-  for (const t of Object.keys(dirStatus) as DirTable[]) {
-    dirStatus[t].expected = null
-    dirStatus[t].received = 0
-    dirStatus[t].complete = false
+function clearColumnStatus(): void {
+  for (const t of Object.keys(columnStatus) as ColumnTable[]) {
+    columnStatus[t].expected = null
+    columnStatus[t].received = 0
+    columnStatus[t].complete = false
   }
 }
 
@@ -408,7 +408,7 @@ function clearDirStatus(): void {
  * 桌面右栏底部与手机底部常驻停车条共用这一份——过滤规则写两遍迟早会长歪。
  * 目录未到 / 固件没登记时是空数组，调用方一律 v-if 整条不渲染（不放按了没反应的假按钮）。
  */
-export const stopCmds = computed<CmdDirItem[]>(() =>
+export const stopCmds = computed<CmdColumnItem[]>(() =>
   Object.values(commandMap)
     .filter((c) => cmdSpec(c.tag) === CmdSpec.Stop)
     .sort((a, b) => a.index - b.index),
@@ -417,12 +417,12 @@ export const stopCmds = computed<CmdDirItem[]>(() =>
 export const pendingTunable = reactive(new Set<number>())
 /** 参数表单击选中的调参项 index（右侧底部缩略卡据此编辑）；null=未选中 */
 export const selectedTunableIndex = ref<number | null>(null)
-export const selectedTunableItem = computed<DirItem | null>(() =>
+export const selectedTunableItem = computed<ColumnItem | null>(() =>
   selectedTunableIndex.value === null ? null : (tunableMap[selectedTunableIndex.value] ?? null),
 )
 /** 实参表单击选中的监控量 index（右侧底部缩略卡据此查看实时值/订阅/5s 简图）；null=未选中 */
 export const selectedMonitorIndex = ref<number | null>(null)
-export const selectedMonitorItem = computed<DirItem | null>(() =>
+export const selectedMonitorItem = computed<ColumnItem | null>(() =>
   selectedMonitorIndex.value === null ? null : (monitorMap[selectedMonitorIndex.value] ?? null),
 )
 
@@ -445,7 +445,7 @@ export const monitorLatest = reactive<Record<number, any>>({})
    按中文名"电池电量"在 monitorMap 里定位，不依赖 index：真机/演示同名同义，
    且 index 随表增删变动；前端只展示，协议层无需为它新增字段。 */
 const BATTERY_NAME = '电池电量'
-export const batteryItem = computed<DirItem | null>(() => {
+export const batteryItem = computed<ColumnItem | null>(() => {
   for (const it of Object.values(monitorMap)) {
     if (it.name === BATTERY_NAME) return it
   }
@@ -643,7 +643,7 @@ const desiredSubs = new Map<number, { sub: boolean; fast: boolean }>()
 const restoredSubs = new Set<number>()
 
 /** 目录项到达后，按持久化意向补发订阅（逐项触发，天然与目录分批同节奏） */
-function restoreSubscription(item: DirItem): void {
+function restoreSubscription(item: ColumnItem): void {
   const want = desiredSubs.get(item.index)
   if (!want || restoredSubs.has(item.index)) return
   restoredSubs.add(item.index)
@@ -701,17 +701,17 @@ export function tagLabel(tag: number): string {
 }
 
 /** 可绑到曲线通道的监听量：数值类型且当前已订阅（x/y/yaw 也算） */
-export const plottableItems = computed<DirItem[]>(() =>
+export const plottableItems = computed<ColumnItem[]>(() =>
   sortedMonitor(monitorMap).filter((it) => tagSubscribed(it.tag) && valueSize(it.type) > 0),
 )
 
-function sortedIndices(map: Record<number, DirItem>): number[] {
+function sortedIndices(map: Record<number, ColumnItem>): number[] {
   return Object.keys(map)
     .map(Number)
     .sort((a, b) => a - b)
 }
 
-export function sortedMonitor(map: Record<number, DirItem>): DirItem[] {
+export function sortedMonitor(map: Record<number, ColumnItem>): ColumnItem[] {
   // 已订阅优先（高速排前），同档按 index；未订阅按 index 跟在后面
   return sortedIndices(map)
     .map((i) => map[i]!)
@@ -729,7 +729,7 @@ export function sortedMonitor(map: Record<number, DirItem>): DirItem[] {
 }
 
 /** 参数表页面实际渲染的行（带搜索过滤） */
-export const visibleRows = computed<DirItem[]>(() => {
+export const visibleRows = computed<ColumnItem[]>(() => {
   const map = paramTable.value === 'monitor' ? monitorMap : tunableMap
   const list =
     paramTable.value === 'monitor' ? sortedMonitor(map) : sortedIndices(map).map((i) => map[i]!)
@@ -979,8 +979,8 @@ function handleEvent(e: RxEvent): void {
     // 主控看门狗靠它自己收到的 Ping 工作，不依赖前端处理 Pong
     return
   }
-  if (e.kind === 'directory') {
-    commStats.dirFrames++
+  if (e.kind === 'column') {
+    commStats.columnFrames++
     const item = e.item
     if (e.table === 'tunable') {
       tunableMap[item.index] = item
@@ -1008,13 +1008,13 @@ function handleEvent(e: RxEvent): void {
     )
     return
   }
-  if (e.kind === 'keyDirectory') {
+  if (e.kind === 'keyColumn') {
     // 按键目录：一条按键一帧，按 index 存表（S1 不做 UI，只存储）
     keyMap[e.item.index] = e.item
     pushDiag('EVT', `按键目录 #${e.item.index} ${e.item.name}`)
     return
   }
-  if (e.kind === 'cmdDirectory') {
+  if (e.kind === 'cmdColumn') {
     // 动作命令目录：一条命令一帧，按命令字存表，右侧面板据此渲染表单
     commandMap[e.item.index] = e.item
     return
@@ -1035,8 +1035,8 @@ function handleEvent(e: RxEvent): void {
     const label = cmdLabel(e.echoCmd, e.echoPayload)
     if (getLow(e.status, 7) === 0) {
       pushDiag('ACK', `命令 ${label} 已确认`)
-      const t = DIR_BY_REQ[e.echoCmd]
-      if (t && e.status === RespStatus.ok_info && e.reason.length > 0) dirStatus[t].expected = e.reason[0]!
+      const t = COLUMN_BY_REQ[e.echoCmd]
+      if (t && e.status === RespStatus.ok_info && e.reason.length > 0) columnStatus[t].expected = e.reason[0]!
       // SetTunable 统一走 Response：原话 payload 首字节是 index，据此结算本地"等待确认"
       if (e.echoCmd === CmdGet.SetTunable && e.echoPayload.length > 0) {
         const idx = e.echoPayload[0]!
@@ -1133,32 +1133,47 @@ setInterval(() => {
 }, 50)
 
 /* ===== 串口回调挂载 ===== */
+/* 切换接入方式会重建 transport，并走一轮 disconnect/connected。
+   目录属于设备会话、不属于通道：这段窗口跳过清表与重拉，切完保留上一轮目录。 */
+let switchingAccess = false
+async function withoutCatalogReset(fn: () => Promise<void>): Promise<void> {
+  switchingAccess = true
+  try {
+    await fn()
+  } finally {
+    switchingAccess = false
+  }
+}
+
 serialClient.onStatus = (state, message) => {
   connState.value = state
   statusText.value = message
   pushDiag('EVT', `连接状态：${state}（${message}）`)
   if (state === 'connected') {
-    // 新一轮连接：允许按持久化意向重新补发订阅（connected 必定转发，不受重试去重影响）
-    restoredSubs.clear()
-    // 连上自动拉四张表，标题栏按钮也可随时手动刷新
-    void fetchTunable()
-    void fetchMonitor()
-    void fetchCommands()
-    void fetchKeys()
-    // 后端模式：目录已在后端缓存，连上先拉一次 HTTP 初值把完整性补齐
-    if (backendMode.value) {
-      void fetchDirStatus().then((d) => {
-        if (d) Object.assign(dirStatus, d)
-      })
+    if (!switchingAccess) {
+      // 新一轮连接：允许按持久化意向重新补发订阅（connected 必定转发，不受重试去重影响）
+      restoredSubs.clear()
+      void fetchTunable()
+      void fetchMonitor()
+      void fetchCommands()
+      void fetchKeys()
+      // 后端模式：目录已在后端缓存，连上先拉一次 HTTP 初值把完整性补齐
+      if (backendMode.value) {
+        void fetchColumnStatus().then((d) => {
+          if (d) Object.assign(columnStatus, d)
+        })
+      }
     }
-    startPing() // 同时启动80ms心跳；主控300ms收不到Ping会自动停推监控值并收车
+    startPing() // 心跳照常起；主控300ms收不到Ping会停推监控值并收车
   } else {
-    stopPing() // 断开/连接中/出错都停心跳，避免向已关闭的端口写
-    clearPendingTunable() // 待确认的写参也全部作废
-    clearAllKeyAcks() // 按键事件的补发同样作废，重连后不补旧边沿
-    clearDirStatus() // 目录完整性只属于当前后端会话
-    selectedTunableIndex.value = null
-    selectedMonitorIndex.value = null
+    stopPing()
+    if (!switchingAccess) {
+      clearPendingTunable()
+      clearAllKeyAcks()
+      clearColumnStatus() // 目录完整性只属于当前设备会话
+      selectedTunableIndex.value = null
+      selectedMonitorIndex.value = null
+    }
   }
 }
 serialClient.onData = (data) => {
@@ -1171,7 +1186,7 @@ serialClient.onData = (data) => {
   }
   parser.feed(data, (e) => {
     handleEvent(e)
-    refreshDirStatus()
+    refreshColumnStatus()
   })
 }
 // 后端中转模式：固件回执异常（补发预算耗尽/无法结算）。Response 帧本身的
@@ -1192,6 +1207,131 @@ serialClient.onChartSuggest = (s) => {
   pushChartSuggestion(s)
 }
 
+/* ===== 后端设备清单与两级连接 =====
+   右上角「连接后端」只做 1s HTTP 轮询；设备页点某台才建立 /ws?device=<id>。
+   后端自主发现并连接下位机，前端不参与。 */
+export interface DeviceInfo {
+  id: string
+  name: string | null
+  status: string
+  connected: boolean
+  transport: string | null
+  peer: [string, number] | null
+}
+
+/** 后端可达状态：未尝试 / 可达 / 较慢 / 不可达；与 connected（已连设备 WS）互不替代 */
+export type BackendState = 'idle' | 'ok' | 'slow' | 'offline'
+export const backendState = ref<BackendState>('idle')
+export const backendUsable = computed(() => backendState.value === 'ok' || backendState.value === 'slow')
+/** 右上角开关：只控制 HTTP 轮询，不建立 WS */
+export const pollEnabled = ref(false)
+export const devices = ref<DeviceInfo[]>([])
+/** 当前 WS 绑定的设备 id；null = 未连任何设备 */
+export const selectedDeviceId = ref<string | null>(null)
+
+const DEVICE_POLL_MS = 1000
+const POLL_TIMEOUT_MS = 2000
+const SLOW_POLL_MS = 800
+let devicePollTimer = 0
+let devicePollInFlight = false
+
+async function pollDevices(): Promise<void> {
+  if (devicePollInFlight) return
+  devicePollInFlight = true
+  const t0 = performance.now()
+  try {
+    const r = await fetch(`${apiBaseOf(currentWsUrl())}/api/status`, {
+      signal: AbortSignal.timeout(POLL_TIMEOUT_MS),
+    })
+    if (!r.ok) throw new Error(`HTTP ${r.status}`)
+    const data = (await r.json()) as { devices: DeviceInfo[] }
+    devices.value = data.devices
+    backendState.value = performance.now() - t0 >= SLOW_POLL_MS ? 'slow' : 'ok'
+  } catch {
+    devices.value = []
+    backendState.value = 'offline'
+  } finally {
+    devicePollInFlight = false
+  }
+}
+
+export function startDevicePolling(): void {
+  if (devicePollTimer) return
+  pollEnabled.value = true
+  void pollDevices()
+  devicePollTimer = window.setInterval(() => void pollDevices(), DEVICE_POLL_MS)
+}
+
+export function stopDevicePolling(): void {
+  if (devicePollTimer) window.clearInterval(devicePollTimer)
+  devicePollTimer = 0
+  pollEnabled.value = false
+  backendState.value = 'idle'
+  devices.value = []
+}
+
+export function toggleDevicePolling(): void {
+  if (pollEnabled.value) stopDevicePolling()
+  else startDevicePolling()
+}
+
+/** 换设备 = 清掉上一台的目录/监控/待确认缓存（不同设备的目录表本就不同） */
+function resetDeviceState(): void {
+  for (const k of Object.keys(tunableMap)) delete tunableMap[Number(k)]
+  for (const k of Object.keys(commandMap)) delete commandMap[Number(k)]
+  for (const k of Object.keys(keyMap)) delete keyMap[Number(k)]
+  clearMonitorData()
+  clearPendingTunable()
+  clearColumnStatus()
+}
+
+export async function connectDevice(id: string): Promise<void> {
+  if (connected.value) await serialClient.disconnect()
+  resetDeviceState()
+  selectedDeviceId.value = id
+  setDeviceTarget(id)
+  try {
+    await serialClient.connect(baud)
+  } catch (e) {
+    selectedDeviceId.value = null
+    setDeviceTarget(null)
+    const msg = `连接设备失败：${(e as Error).message}`
+    statusText.value = msg
+    pushDiag('ERR', msg)
+  }
+}
+
+export async function disconnectDevice(): Promise<void> {
+  await serialClient.disconnect()
+  selectedDeviceId.value = null
+  setDeviceTarget(null)
+  resetDeviceState()
+}
+
+/** 设备页 ×：HTTP 删掉后端登记的这台设备（死设备回收）；404 视为已被后端清掉 */
+export async function deleteDevice(id: string): Promise<void> {
+  // 删正在看的设备先断 WS，避免后端移除 Proto 后前端 onclose 触发自动重连
+  if (selectedDeviceId.value === id) await disconnectDevice()
+  try {
+    const r = await fetch(`${apiBaseOf(currentWsUrl())}/api/devices/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      signal: AbortSignal.timeout(POLL_TIMEOUT_MS),
+    })
+    if (!r.ok && r.status !== 404) throw new Error(`HTTP ${r.status}`)
+    devices.value = devices.value.filter((d) => d.id !== id)
+  } catch (e) {
+    const msg = `删除设备失败：${(e as Error).message}`
+    statusText.value = msg
+    pushDiag('ERR', msg)
+  }
+}
+
+/** 自动连接：后端模式只启轮询，实机模式才连串口 */
+export function autoLink(): void {
+  if (accessMode.value === 'backend') startDevicePolling()
+  else void serialClient.autoConnect(baud)
+}
+
 /* ===== 动作：连接 / 演示 ===== */
 export async function pickPort(): Promise<void> {
   try {
@@ -1204,6 +1344,10 @@ export async function pickPort(): Promise<void> {
 }
 
 export async function toggleConnect(): Promise<void> {
+  if (accessMode.value === 'backend') {
+    toggleDevicePolling()
+    return
+  }
   if (connected.value) {
     await serialClient.disconnect()
     return
@@ -1218,9 +1362,11 @@ export async function toggleConnect(): Promise<void> {
 }
 
 export async function setDemoMode(on: boolean): Promise<void> {
-  // 演示与后端互斥：开演示先把后端模式撤掉
-  if (on && backendMode.value) await serialClient.setBackendMode(false)
-  await serialClient.setDemoMode(on)
+  await withoutCatalogReset(async () => {
+    // 演示与后端互斥：开演示先把后端模式撤掉
+    if (on && backendMode.value) await serialClient.setBackendMode(false)
+    await serialClient.setDemoMode(on)
+  })
   demoMode.value = on
   backendMode.value = serialClient.isBackend
   connState.value = serialClient.state
@@ -1229,13 +1375,16 @@ export async function setDemoMode(on: boolean): Promise<void> {
 
 /** 顶栏「后端」开关：切到 Python backend（地址按页面来源推导、设置页可覆盖），与演示互斥 */
 export async function setBackendMode(on: boolean): Promise<void> {
-  if (on && demoMode.value) await serialClient.setDemoMode(false)
-  await serialClient.setBackendMode(on)
+  await withoutCatalogReset(async () => {
+    if (on && demoMode.value) await serialClient.setDemoMode(false)
+    await serialClient.setBackendMode(on)
+  })
   backendMode.value = serialClient.isBackend
   demoMode.value = serialClient.isDemo
   connState.value = serialClient.state
   savePrefs({ backend: serialClient.isBackend, demo: serialClient.isDemo })
-  if (on && autoConnect.value) void serialClient.autoConnect(baud)
+  if (on && autoConnect.value) autoLink()
+  else if (!on) stopDevicePolling()
 }
 
 /** 接入方式三选一，由 demoMode、backendMode 两个已持久化的布尔派生，不额外存第三份状态 */
@@ -1252,9 +1401,13 @@ export async function setAccessMode(m: AccessMode): Promise<void> {
   demoMode.value = m === 'demo'
   backendMode.value = m === 'backend'
   savePrefs({ demo: m === 'demo', backend: m === 'backend' })
-  await serialClient.setAccessMode(m)
+  await withoutCatalogReset(() => serialClient.setAccessMode(m))
   connState.value = serialClient.state
-  if (m === 'backend' && autoConnect.value) void serialClient.autoConnect(baud)
+  if (m === 'backend' && autoConnect.value) autoLink()
+  else if (m !== 'backend') {
+    stopDevicePolling()
+    if (view.value === 'devices') view.value = 'params'
+  }
 }
 
 /** 设置页改帧头：只写 prefs，协议层直接读，没有镜像要同步 */
@@ -1286,7 +1439,7 @@ export function setAutoConnect(on: boolean): void {
   serialClient.setAutoConnect(on)
   pushDiag('EVT', on ? '已开启自动连接' : '已关闭自动连接')
   // 开启时立即发起一次连接，避免开关打开却停在断开状态
-  if (on && !connected.value && !demoMode.value) void serialClient.autoConnect(baud)
+  if (on && !connected.value && !demoMode.value) autoLink()
 }
 
 /* ===== 动作：获取数据表 ===== */
@@ -1332,7 +1485,7 @@ export async function fetchCommands(): Promise<void> {
 export async function fetchKeys(): Promise<void> {
   if (!connected.value) return
   for (const k of Object.keys(keyMap)) delete keyMap[Number(k)]
-  await sendFrame(requestKeyDir(), '请求按键目录')
+  await sendFrame(requestKeyColumn(), '请求按键目录')
 }
 
 /** 一键刷新：清空并重新拉取四张目录表（调参/实参/命令/按键）。
@@ -1358,6 +1511,19 @@ export async function sendCommand(index: number, values: any[]): Promise<void> {
   const item = commandMap[index]
   if (!item) return
   await sendFrame(commandSend(item, values), `下发命令 ${item.name}`)
+}
+
+/** STOP ALL（固定按钮）：后端模式调 HTTP /api/stop 置 abort + 清队列 + 全量停车；
+ *  直连模式没有后端脚本可杀，按目录连发所有 SPEC=Stop 帧（单项帧走排队，不升级）。 */
+export async function stopAll(): Promise<void> {
+  if (!connected.value) return
+  if (backendMode.value) {
+    await postApi('/api/stop')
+    return
+  }
+  for (const c of stopCmds.value) {
+    await sendCommand(c.index, [])
+  }
 }
 
 /* ===== 动作：订阅 / 退订（同一条 Subscribe，sub=false 即退订） ===== */
@@ -1410,7 +1576,7 @@ export async function setTunableValue(index: number, value: any): Promise<void> 
 }
 
 /** 数值显示格式化：浮点固定 3 位小数（防位数跳动），整数原样，bool/onoff 显开关 */
-export function formatValue(item: DirItem, v: any): string {
+export function formatValue(item: ColumnItem, v: any): string {
   if (typeof v === 'string') return v // color: #RRGGBB
   if (item.type === ValueType.Bool || item.type === ValueType.OnOff) return v ? '开' : '关'
   if (item.type === ValueType.Float || item.type === ValueType.Double) {
@@ -1420,7 +1586,7 @@ export function formatValue(item: DirItem, v: any): string {
 }
 
 /** 迷你列表用的紧凑数值格式：4 位有效数字，极大/极自动用科学计数法 */
-export function formatValueCompact(item: DirItem, v: any): string {
+export function formatValueCompact(item: ColumnItem, v: any): string {
   if (typeof v === 'string') return v
   if (item.type === ValueType.Bool || item.type === ValueType.OnOff) return v ? '开' : '关'
   if (typeof v !== 'number') return String(v)

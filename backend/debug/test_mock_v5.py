@@ -6,22 +6,22 @@
 from __future__ import annotations
 
 import struct
+from functools import partial
 
 from app.protocol import (
     CmdGet,
     CmdPost,
     ValueType,
-    command_send,
     decode_response,
-    ping,
-    request_command,
-    request_key_table,
-    request_monitor,
-    request_tunable,
-    set_tunable,
-    subscribe,
+    build_frame,
 )
-from debug.mock_v5 import _MockV5Core
+from debug.mock_v5 import _MockV5Core, command_send, request_column, set_tunable, subscribe
+
+# 目录请求便捷别名：request_column 绑定各自命令字
+request_tunable = partial(request_column, CmdGet.RequestTunable)
+request_monitor = partial(request_column, CmdGet.RequestMonitor)
+request_command = partial(request_column, CmdGet.RequestCommand)
+request_key_table = partial(request_column, CmdGet.RequestKeyColumn)
 
 passed = 0
 failed = 0
@@ -49,10 +49,10 @@ def main() -> None:
     core.receive(request_key_table())
     tick(60)
 
-    tun = [p for c, p in frames if c == CmdPost.TunableDirectory]
-    mon = [p for c, p in frames if c == CmdPost.MonitorDirectory]
-    cmd = [p for c, p in frames if c == CmdPost.CMDDirectory]
-    key = [p for c, p in frames if c == CmdPost.KeyDirectory]
+    tun = [p for c, p in frames if c == CmdPost.TunableColumn]
+    mon = [p for c, p in frames if c == CmdPost.MonitorColumn]
+    cmd = [p for c, p in frames if c == CmdPost.CMDColumn]
+    key = [p for c, p in frames if c == CmdPost.KeyColumn]
     check("调参目录 8 项", len(tun) == 8, f"got {len(tun)}")
     check("监控目录 15 项", len(mon) == 15, f"got {len(mon)}")
     check("命令目录 5 项", len(cmd) == 5, f"got {len(cmd)}")
@@ -69,7 +69,7 @@ def main() -> None:
 
     # ② Ping → Pong
     n_pong = sum(1 for c, _ in frames if c == CmdPost.Pong)
-    core.receive(ping())
+    core.receive(build_frame(CmdGet.Ping))
     tick(1)
     check("Ping → Pong", sum(1 for c, _ in frames if c == CmdPost.Pong) == n_pong + 1)
 
@@ -116,7 +116,7 @@ def main() -> None:
 
     # ⑥ 坏帧静默丢弃（XOR 改坏一个字节，不应产生 Pong）
     n_pong = sum(1 for c, _ in frames if c == CmdPost.Pong)
-    bad = bytearray(ping())
+    bad = bytearray(build_frame(CmdGet.Ping))
     bad[-1] ^= 0xFF
     core.receive(bytes(bad))
     tick(1)

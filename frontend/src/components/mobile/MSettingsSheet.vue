@@ -94,12 +94,12 @@
       </div>
 
       <button
-        v-if="!connected"
+        v-if="accessMode === 'backend' ? !pollEnabled : !connected"
         class="m-btn m-btn--primary"
         style="width: 100%; margin-top: 10px"
         @click="onConnect"
       >
-        连接
+        {{ accessMode === 'backend' ? '连接后端' : '连接' }}
       </button>
       <button
         v-else
@@ -107,7 +107,7 @@
         style="width: 100%; margin-top: 10px"
         @click="onDisconnect"
       >
-        断开
+        {{ accessMode === 'backend' ? '断开后端' : '断开' }}
       </button>
 
     </div>
@@ -124,6 +124,7 @@ import {
   connected,
   connState,
   desktopView,
+  pollEnabled,
   refreshAll,
   setAccessMode,
   setAutoConnect,

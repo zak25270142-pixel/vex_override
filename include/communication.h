@@ -67,24 +67,24 @@ private:
     // 命令字与上位机共用统一编号：四张目录对压在 0~3 连续，请求帧与上行目录帧同号。
     enum Cmd_Post
     {
-        Post_Tunable_Directory = 0x00, // [index 1B][数据类型 1B][tag 1B][名称长度 1B][名称][单位长度 1B][单位][当前值?B取决于type]
-        Post_Monitor_Directory = 0x01, // 监控目录；tag 为位域字节（见 my_main.h）
-        Post_CMD_Directory     = 0x02, // 动作命令目录帧：[命令字1B][tag 1B][名长][名][参数量][每参:类型+字段名长+字段名][bit7=1时:每参min+max，各按该参类型定宽]，一命令一帧
-        Post_Key_Directory     = 0x03, // 按键目录帧 [index 1B][名称长度 1B][名称]，一项一帧
-        Monitor_Post           = 0x04, // 监控值帧 Payload: [payloadlen 1B][time 2B]([index 1B][值?B取决于type])×N
-        Response               = 0x05, // 通用响应帧 [L][原话cmd][status][附加段][原话payload]
-        Pong                   = 0xFF,
+        Post_Tunable_Column = 0x00, // [index 1B][数据类型 1B][tag 1B][名称长度 1B][名称][单位长度 1B][单位][当前值?B取决于type]
+        Post_Monitor_Column = 0x01, // 监控目录；tag 为位域字节（见 my_main.h）
+        Post_CMD_Column = 0x02, // 动作命令目录帧：[命令字1B][tag 1B][名长][名][参数量][每参:类型+字段名长+字段名][bit7=1时:每参min+max，各按该参类型定宽]，一命令一帧
+        Post_Key_Column = 0x03, // 按键目录帧 [index 1B][名称长度 1B][名称]，一项一帧
+        Monitor_Post = 0x04, // 监控值帧 Payload: [payloadlen 1B][time 2B]([index 1B][值?B取决于type])×N
+        Response = 0x05, // 通用响应帧 [L][原话cmd][status][附加段][原话payload]
+        Pong = 0xFF,
     };
     enum Cmd_Get
     {
         Request_Tunable = 0x00, // Payload:[len 1B][index len B]：len=0全量；非0=只补发这些下标（单段最多 REQ_BUF_CAP 个，受池剩余空间约束）
         Request_Monitor = 0x01, // 同上；接收后发送监控目录（推送由订阅位与链路状态决定）
         Request_Command = 0x02, // 同 Request_Tunable 的 [len][index] 格式；分批回传动作命令目录
-        Request_KeyDir  = 0x03, // 同 Request_Tunable 的 [len][index] 格式；分批回传按键目录
-        Subscribe       = 0x04, // [index 1B][tag 1B]
-        Set_Tunable     = 0x05, // 固定9B: [index 1B][value 8B]
-        Key_Event       = 0x06, // [index 1B][state 1B]：1=按下 0=抬起，电平幂等
-        Ping            = 0xFF,
+        Request_KeyColumn = 0x03, // 同 Request_Tunable 的 [len][index] 格式；分批回传按键目录
+        Subscribe = 0x04, // [index 1B][tag 1B]
+        Set_Tunable = 0x05, // 固定9B: [index 1B][value 8B]
+        Key_Event = 0x06, // [index 1B][state 1B]：1=按下 0=抬起，电平幂等
+        Ping = 0xFF,
     };
     // 四张目录表的选择子：序号即 tables 数组下标
     enum Table : uint8_t

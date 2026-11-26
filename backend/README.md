@@ -2,7 +2,7 @@
 
 插在 Vue3 上位机与 V5 主控之间的 FastAPI 服务：
 
-- **WebSocket `/ws`**：设备上行帧原样二进制透传给上位机（前端 FrameParser 零改动），上位机下行帧高优先级转发；停车帧走独立队列（不进 UDP 攒包窗口），同时清空脚本待发队列并置 abort
+- **WebSocket `/ws`**：设备上行帧原样二进制透传给上位机（前端 FrameParser 零改动），下行帧 FIFO 转发；STOPALL 清空发送队列与待确认表并置 abort
 - **HTTP `/api/*`**：脚本友好接口（停车、拉目录、订阅、下发命令、记录日志）
 - 三条链路（串口 / WiFi-UDP / WS）并发探测、先完成 Ping/Pong 握手者胜；pyserial 是硬依赖（模块顶层 `import serial`，没装则后端起不来）。协议与 `frontend/src/services/protocol.ts`、`include/communication.h` 一致
 
@@ -28,8 +28,8 @@ cd d:\work\vex\test1\backend
 没有 mode 开关。后端启动即同时探测三条链路，谁先完成 Ping/Pong 握手就用谁：
 
 - 串口（V5 User 口）：逐候选口发 Ping，回 Pong 的才是 User 口
-- WiFi（UDP `8888`，可用 `V5_UDP_HOST` / `V5_UDP_PORT` 改）：靠上行帧发现对端
-- WS（`V5_WS_HOST` / `V5_WS_PORT`，默认 `0.0.0.0:8889`）：bridge 自己监听，
+- WiFi（UDP `8888`，改 `config.json` 的 `udp_bind_host` / `udp_bind_port`）：靠上行帧发现对端
+- WS（`config.json` 的 `ws_bind_host` / `ws_bind_port`，默认 `0.0.0.0:8889`）：bridge 自己监听，
   外部设备 / 调试进程主动接进来；不占用 8000（后端 HTTP + 前端 `/ws`）
 
 选中者失联会自动回到三探测，其余链路可接管；三条链路互斥，未选中时会释放
@@ -61,18 +61,23 @@ JSON 没有注释语法，每个字段“为什么是这个数”的推理写在
 | `cmd_action_min` / `cmd_action_max` | 128 / 159 | 动作命令段 | 命令被误判、停车失效 | 固件 `CMD_BASE` |
 | `fw_lag_stale_ms` | 300 | 监控项判旧阈值 | 新鲜度误判 | 固件 `LINK_PATROL_TICKS=30` |
 | `fw_lag_extrapolate_cap_ms` | 60000 | lag 外推封顶 | 回绕后旧值被当新鲜 | 16 位时间戳 65.5s 回绕 |
-| `max_retries` | 3 | 一帧等不到回执时最多重发几次 | 正常报错 | — |
+| `wait_response_timeout_ms` | 100 | 静默多久重发（ms） | 调小→无谓重发；调大→确认变慢 | — |
+| `response_deadline_ms` | 400 | 静默多久放弃（ms）；固件回 retry 会重置 | 调小→忙时误放弃；调大→失败发现变慢 | — |
 | `table_resend_rounds` | 3 | 目录缺项“对照→补发”最多几轮 | 正常报错 | — |
 | `max_groups` | 4 | 脚本建议曲线最多几组 | 脚本侧被拒 | 前端 `CHANNELS` 4 路，组数=通道数 |
 | `max_items` | 4 | 每组最多几条建议曲线 | 脚本侧被拒 | 前端 4 通道 × 5 槽，每组留 1 槽空余 |
 | `max_frames` | 5000 | 一次记录最多存多少拍（100Hz 下 50s） | 记录被截断 | 100Hz × 50s；宽表 50 列约 2MB |
 | `same_tick_ms` | 2.0 | 相差多少毫秒内算同一拍 | 拍被拆散或错并 | 固件 10ms 一拍，同帧共一个时间戳 |
+| `pytest_dir` | pytest | 标定数据默认落盘目录（相对 backend/） | 数据落错目录 | — |
 | `min_gap_ms` | 2 | UDP 数据报最小发送间隔（ms） | 丢包变多（不报错） | 实测 448B 单包 2/3/5ms 丢 1.25%/2.75%/1.50% |
 | `batch_window_s` | 0.005 | 攒包窗口（秒） | 延迟 / 包数变化 | — |
 | `batch_max_bytes` | 480 | 单数据报字节上限 | 超 MTU、丢包（不报错） | `max_payload + 3`（现值 445 → 整帧 448B）；满长帧一包只放一帧 |
-| `batch_max_acks` | 6 | 单数据报内需回执帧上限 | 回执扎堆、重发变多 | 上位机攒包节流：固件 rx 逐帧直接回、无回执队列，留余量给 ACK 匹配 |
 | `buffer_bytes` | 4194304 | PC 侧接收缓冲（字节） | 丢包（不报错） | — |
 | `max_packet_bytes` | 65535 | 单次 recvfrom 上限（字节） | 大包被截断 | UDP 单报文系统硬上限；整帧按 `max_payload` 计算 |
+| `udp_bind_host` | 0.0.0.0 | UDP 监听地址 | 设备连不上 | `0.0.0.0` = 本机全部网卡 |
+| `udp_bind_port` | 8888 | UDP 监听端口 | 设备连不上 / 端口冲突 | 与 Hi3861 侧 `SERVER_PORT` 一致 |
+| `ws_bind_host` | 0.0.0.0 | WS 设备链路监听地址 | 调试假设备连不上 | 不是前端页面用的 8000 |
+| `ws_bind_port` | 8889 | WS 设备链路监听端口 | 调试假设备连不上 | 避开后端 8000 与 UDP 8888 |
 | `serial_port` | "" | 指定串口名（空串=自动探测） | 连不上 | COM5 / `/dev/ttyACM0`；优先级最高 |
 | `serial_match_vids` | ["0x2888"] | 认可的 USB VID（十六进制字符串） | 目标口被漏掉 | 设备管理器里的 VID；普通串口换成芯片 VID |
 | `serial_match_desc` | vex, user | 认可的描述子串（**仅 vid 为空时生效**） | 目标口被漏掉 | pyserial `description` |
@@ -96,7 +101,7 @@ JSON 没有注释语法，每个字段“为什么是这个数”的推理写在
 独占打开；接别人的设备时用 `serial_round_gap_s` 拉开探测间隔，别一直占着别人的口。
 
 **改错不会报错、只会表现为丢包 / 掉线误判的字段**：`min_gap_ms`、
-`batch_window_s`、`batch_max_bytes`、`batch_max_acks`、
+`batch_window_s`、`batch_max_bytes`、
 `buffer_bytes`、`heartbeat_gap_s`、`pong_timeout_s`、
 `udp_pong_timeout_s`、`serial_round_gap_s`、`serial_open_settle_s`。调这些值时先改一点、
 看日志里的丢包 / 掉线记录。识别三字段改错也不报错，只会表现为「找不到设备」或「开了不该开的口」。
@@ -104,12 +109,11 @@ JSON 没有注释语法，每个字段“为什么是这个数”的推理写在
 **留在代码里、不进 JSON 的两类**：
 
 1. 协议语义契约：`CmdPost` / `CmdGet` 命令字、`MONITOR_TAG_*` / `CMD_TAG_*` /
-   `RESP_*` 位域、`ValueType`、`BUILTIN_CMD_NAMES`。改这些不是换个数，是换一套解析
+   `RESP_*` 位域、`ValueType`、`Proto.Registry`（下行命令登记表）/ `cmd_post_name_dict`。改这些不是换个数，是换一套解析
    逻辑——后端/前端的分支是硬编码的（`if cmd == CmdPost.MonitorValue`），放进 JSON
    只会造成“改个数字就能适配”的错觉。真要换协议就得三端一起改源码。
-2. 下行优先级与部署参数：`PRI_STOP` / `PRI_UI` / `PRI_SCRIPT`（改错破坏“停车永远第一”）；
-   `V5_BAUD` / `V5_UDP_*` / `V5_WS_*` / `DEFAULT_UDP_PORT` /
-   `DEFAULT_WS_PORT`（已有环境变量覆盖机制，两套来源会打架）。
+2. 启动开关：`V5_BAUD` / `V5_AUTO_CONNECT`（环境变量，启动时读一次）。
+   UDP / WS 监听地址已放进 `config.json`（`udp_bind_*` / `ws_bind_*`），与串口名同一处。
 
 长度 / 容量 / 标识类的协议参数（`frame_head` / `max_payload` / `discovery_*` /
 `req_list_max` / `cmd_action_*` / `fw_lag_*`）**不在**上面两类里：改数值即可适配、
@@ -141,12 +145,12 @@ JSON 没有注释语法，每个字段“为什么是这个数”的推理写在
 - 假设备顶替真 V5：四张表（burst + OK 项数）、订阅后 100Hz/80ms 推送、调参回显、
   命令回执、80ms 心跳；「原地转向」永远返回 BUSY 拒绝，用来演示拒绝 toast；
   「设备备注」是 str 类型只读项（2026-10-25 协议行为）
-- 断线语义：杀掉假设备进程 → 后端 `connected=false`、status `disconnected`，已收到的
+- 断线语义：杀掉假设备进程 → 后端 `connected=false`、status `reconnecting`，已收到的
   目录缓存保留；重新拉起后回到探测态并重新被选中、清缓存并重拉四张表（订阅意图同步补发）
 - 自测（内核级，不起服务）：`.\.venv\Scripts\python -m debug.test_mock_v5`
 
 
-自测（无需串口、不起服务；改了协议/hub 后跑一遍）：
+自测（无需串口、不起服务；改了协议/proto 后跑一遍）：
 
 ```bash
 cd d:\work\vex\test1\backend
@@ -179,7 +183,7 @@ cd d:\work\vex\test1\backend
 4. **链路通但对方不讲这个协议**（帧头后的命令字全不认识）：固件还是旧版，重新下载。
 5. **以上都正常但表格不出来**：点「获取调参表 / 获取实参表」请求目录；个别量没数据，查该项订阅档位是否为「未订阅」。
 
-后端模式下连接状态与端口列表看 `GET /api/status`。链路活性按通道判定：后端每 80ms 发一次 Ping；串口 / WS 超过 0.3s 收不到 Pong 判掉线（固件 300ms 无 Ping 停推是同一事件的第二见证），Hub 随即每 5s 重试一轮并自动重连。UDP 的 Pong 超时放宽到 2.0s，且 UDP 本身不报 disconnected（只清 peer 回发现态），由选路仲裁层补报并回到三探测。
+后端模式下设备连接状态看 `GET /api/status`，端口列表看 `GET /api/ports`。链路活性按通道判定：后端每 80ms 发一次 Ping；串口 / WS 超过 0.3s 收不到 Pong 判掉线（固件 300ms 无 Ping 停推是同一事件的第二见证），Proto 随即每 5s 重试一轮并自动重连。UDP 的 Pong 超时放宽到 2.0s，且 UDP 本身不报 reconnecting（只清 peer 回发现态），由选路仲裁层补报并回到三探测。
 
 > 2026-10-23：后端 FrameParser 的 RxStats 诊断计数（bytes/frames/badChecksum/unknownCmd/overflow）已删除——
 > 后端模式下它零读者（脚本没连上读 `/api/status` 就够，链路活性由 80ms Ping +
@@ -373,9 +377,9 @@ while ...:
 
 ## 安全约定
 
-- 停车按“脚本在不在跑”分流：脚本在跑时按任意停车按钮 → 杀脚本（置 abort、清脚本队列）+ **全部**停车命令；脚本没在跑 → 只发按钮对应的那一条，不连坐、不置 abort。脚本自己调 `v.stop()` 也只发指定的那一条（默认「停止底盘」）。`/api/stop` 是无条件全量的外部紧急入口。停车帧一律 `PRI_STOP` 插队
+- STOPALL（`/api/stop`、上位机 STOPALL 键）：置 abort + 清发送队列与待确认表 + 停脚本记录会话，回到刚连完的干净状态；再下发所有 `SPEC=Stop` 命令字——下位机没登记时退化成只停脚本。脚本侧单项停车 `v.stop()` 只发指定那一条、走 FIFO 排队、不置 abort
 - `cmd` 参数个数必须与命令目录完全一致，少参/多参都会 400；目录里带取值范围的字段（tag bit7）还会校验上下限，越界同样 400
-- 心跳与重连：后端 80ms 一发 Ping；下位机 300ms 收不到 Ping 会停推监控（link_ok，communication.h LINK_PATROL_TICKS=30）。串口 / WS 超过 0.3s 收不到 Pong 判掉线并自动重连（重连后自动重拉目录、补发订阅）；WiFi/UDP 的 Pong 超时放宽到 2.0s，且 UDP 本身只清 peer 回发现态、不报 disconnected，由选路仲裁层补报并回三探测。掉线后先按上次对端定向重试 250ms×6（预算 1.5s），用尽后转轮询（串口逐口 120ms、UDP 等广播 1.2s）；默认只开 config.json 识别依据命中的口（VEX VID 0x2888），其余串口一律不抢占；接普通设备改识别依据，填了 `serial_port` 时只开这个口、跳过其余条件
-- 目录缓存：连上后自动拉四张表并按 index 缓存原始帧，多客户端重复请求不打车；怀疑缓存过期/半表时 `POST /api/dirs/refresh` 强制刷新（或脚本里 `v.refresh_dirs()`）
+- 心跳与重连：后端 80ms 一发 Ping；下位机 300ms 收不到 Ping 会停推监控（link_ok，communication.h LINK_PATROL_TICKS=30）。串口 / WS 超过 0.3s 收不到 Pong 判掉线并自动重连（重连后自动重拉目录、补发订阅）；WiFi/UDP 的 Pong 超时放宽到 2.0s，且 UDP 本身只清 peer 回发现态、不报 reconnecting，由选路仲裁层补报并回三探测。掉线后先按上次对端定向重试 250ms×6（预算 1.5s），用尽后转轮询（串口逐口 120ms、UDP 等广播 1.2s）；默认只开 config.json 识别依据命中的口（VEX VID 0x2888），其余串口一律不抢占；接普通设备改识别依据，填了 `serial_port` 时只开这个口、跳过其余条件
+- 目录缓存：连上后自动拉四张表并按 index 缓存原始帧，多客户端重复请求不打车；怀疑缓存过期/半表时 `POST /api/columns/refresh` 强制刷新（或脚本里 `v.refresh_tables()`）
 - 脚本退出：曾 `sub("push"/"both")` 的项应显式 `unsub`，或 finally 里 `v.clear_script_subs()` 一键清掉 script 侧订阅意图
 - 不内置看门狗，按测试场景自行在脚本里超时 `v.stop()`

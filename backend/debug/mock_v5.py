@@ -3,10 +3,10 @@ Mock V5：没有真车/真固件时，模拟一台讲本协议的 V5 主控（�
 
 为什么在 backend 侧而不是小程序/浏览器里造帧：
   - 上位机（小程序/网页）连的是 WS，mock 顶替的是"串口后面的那台车"——
-    WS 透传、status/alert 带外消息、订阅 diff、停车插队、重连全部走真实路径，
+    WS 透传、status/alert 带外消息、订阅 diff、STOPALL、重连全部走真实路径，
     客户端演示模式把这些全绕掉了，测了个寂寞
   - 一台 mock 同时服务小程序和网页两个上位机（各开各的 WS，订阅互不干扰）
-  - 模拟逻辑与 protocol.py 的构建器同源，不复制帧格式知识
+  - 下行帧夹具在本文件，用协议原语拼字节；业务侧组帧一律走 Proto 的 frame_* 方法
 
 怎么用（真车时不会启动本进程）：
     .\\.venv\\Scripts\\python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
@@ -31,13 +31,14 @@ from app.config import CONFIG
 from app.protocol import (
     CmdGet,
     CmdPost,
-    CmdSpec,
+    CmdType,
     get_bit,
     RespStatus,
     ValueType,
     build_frame,
     decode_value,
     encode_value,
+    encode_value8,
     respond_info_len,
     value_size,
 )
@@ -65,6 +66,36 @@ def build_response(echo_cmd: int, echo_payload: bytes = b"", status: int = RespS
     body += echo_payload
     return build_frame(CmdPost.Response, bytes([len(body)]) + body)
 
+# ---------- 假设备侧下行帧夹具（仅供 debug 造原始字节）----------
+# 业务侧不提供这些函数：组帧是 Proto 实例的方法，类型/字段自查目录表。
+# 测试要能指定任意 type/cmd 造帧，所以这里用协议原语直接拼。
+
+def request_column(cmd: int, indices: list[int] | None = None) -> bytes:
+    """目录请求帧：indices=None/空=全量，非空=按表下标补发。"""
+    idx = list(indices or [])
+    if len(idx) > CONFIG.req_list_max:
+        raise ValueError(f"补发列表 {len(idx)} 项超上限 {CONFIG.req_list_max}，应改全量重拉")
+    return build_frame(cmd, bytes([len(idx)]) + bytes(idx))
+
+
+def subscribe(index: int, sub: bool, fast: bool) -> bytes:
+    """订阅帧：只带 SUB/FAST 两位。"""
+    tag = (0b10000000 if sub else 0) | (0b01000000 if fast else 0)
+    return build_frame(CmdGet.Subscribe, bytes([index, tag]))
+
+
+def set_tunable(index: int, type_: int, value) -> bytes:
+    """写调参帧：类型为显式入参，值 8B 定长。"""
+    return build_frame(CmdGet.SetTunable, bytes([index]) + encode_value8(type_, value))
+
+
+def command_send(cmd_index: int, field_types: list[int], values: list) -> bytes:
+    """动作命令帧：字段类型显式入参，按真实宽度紧凑编码。"""
+    payload = bytearray()
+    for t, v in zip(field_types, values):
+        payload.extend(encode_value(t, v))
+    return build_frame(cmd_index, bytes(payload))
+
 # 监控项语义种类（tag 低 3 位，与 my_main.h 的语义种类编号一致；
 # protocol.py 未导出枚举，这里按位值用）
 _KIND_POS_X = 1
@@ -74,7 +105,7 @@ _KIND_YAW = 3
 _VT = ValueType
 
 # ---- 模拟的四张表（结构照实车：tag 位域/类型/单位都按协议给） ----
-# 表项用 dict 而不是 dataclass：mock 只负责按协议造字节，不参与 Hub 的目录缓存
+# 表项用 dict 而不是 dataclass：mock 只负责按协议造字节，不参与 Proto 的目录缓存
 
 _MOCK_TUNABLES = [
     {"index": 0, "type": _VT.Float, "name": "速度环KP", "unit": "", "value": 1.2},
@@ -109,7 +140,7 @@ _MOCK_MONITORS = [
 _MOCK_COMMANDS = [
     {
         "index": 0x80,
-        "tag": 0b10000000 | (2 << 4) | int(CmdSpec.Normal),
+        "tag": 0b10000000 | (2 << 4) | int(CmdType.Normal),
         "name": "设置电机电压",
         "fields": [
             {"type": _VT.UInt8, "name": "编号", "min": 0, "max": 7},
@@ -118,7 +149,7 @@ _MOCK_COMMANDS = [
     },
     {
         "index": 0x81,
-        "tag": 0b10000000 | (2 << 4) | int(CmdSpec.Normal),
+        "tag": 0b10000000 | (2 << 4) | int(CmdType.Normal),
         "name": "设置转速",
         "fields": [
             {"type": _VT.UInt8, "name": "编号", "min": 0, "max": 7},
@@ -127,20 +158,20 @@ _MOCK_COMMANDS = [
     },
     {
         "index": 0x82,
-        "tag": 0b10000000 | (1 << 4) | int(CmdSpec.Normal),
+        "tag": 0b10000000 | (1 << 4) | int(CmdType.Normal),
         "name": "直行",
         "fields": [{"type": _VT.Float, "name": "距离", "min": -3.0, "max": 3.0}],
     },
     {
         # 永远 BUSY 拒绝：演示"命令被拒"toast 与 status 位域的人话转换
         "index": 0x83,
-        "tag": 0b10000000 | (1 << 4) | int(CmdSpec.Normal),
+        "tag": 0b10000000 | (1 << 4) | int(CmdType.Normal),
         "name": "原地转向",
         "fields": [{"type": _VT.Float, "name": "角度", "min": -180.0, "max": 180.0}],
     },
     {
         "index": 0x84,
-        "tag": (0 << 4) | int(CmdSpec.Stop),
+        "tag": (0 << 4) | int(CmdType.Stop),
         "name": "停车",
         "fields": [],
     },
@@ -173,7 +204,7 @@ class _MockV5Core:
     """模拟主控内核：四张表 + 10ms 拍 + 下行帧处理。
 
     与 firmware USB_Comm 的行为子集同构（逐条注释标了对应处），上行帧用
-    protocol.py 的构建器组装。线程模型：receive() 在 Hub 的 tx/心跳线程里跑
+    protocol.py 的帧语法原语组装。线程模型：receive() 在 Proto 的 tx/心跳线程里跑
     （入队/改表），tick() 在 mock 自己的 10ms 线程里跑（出帧/算值）——
     队列是 list，append/pop(0) 在 GIL 下原子，表的读写同理；演示够用，
     真机路径的并发纪律在 TransportBridge 侧，不归本类。
@@ -224,7 +255,7 @@ class _MockV5Core:
     # ---------- 下行帧 ----------
 
     def receive(self, frame: bytes) -> None:
-        """收一帧下行帧（Hub/心跳线程经 TransportBridge 的 mock 分支转交）。
+        """收一帧下行帧（Proto/心跳线程经 TransportBridge 的 mock 分支转交）。
 
         每次 send 就是一整帧（上位机组帧后整帧下发），无需粘包状态机；
         但仍做帧头/XOR 校验，坏帧静默丢——与真实固件 rx 状态机一致。
@@ -248,7 +279,7 @@ class _MockV5Core:
             CmdGet.RequestTunable,
             CmdGet.RequestMonitor,
             CmdGet.RequestCommand,
-            CmdGet.RequestKeyDir,
+            CmdGet.RequestKeyColumn,
         ):
             self._on_table_request(cmd, p)
             return
@@ -280,7 +311,7 @@ class _MockV5Core:
             else "monitor"
             if cmd == CmdGet.RequestMonitor
             else "key"
-            if cmd == CmdGet.RequestKeyDir
+            if cmd == CmdGet.RequestKeyColumn
             else "cmd"
         )
         items = {"tunable": self.tun, "monitor": self.mon, "cmd": self.cmd, "key": self.key}[key]
@@ -318,7 +349,7 @@ class _MockV5Core:
     def _on_subscribe(self, cmd: int, p: bytes) -> None:
         """订阅/退订：只合并上位机负责的 SUB/FAST 两位，保留本机 GETTER/KIND。
 
-        与固件 handle_command 的合并逻辑一致；Subscribe 有回执（is_ack_tracked）。
+        与固件 handle_command 的合并逻辑一致；Subscribe 有回执。
         """
         if len(p) < 2:
             return
@@ -405,7 +436,7 @@ class _MockV5Core:
                 content += encode_value(f["type"], f["min"])
                 content += encode_value(f["type"], f["max"])
         return build_frame(
-            CmdPost.CMDDirectory,
+            CmdPost.CMDColumn,
             len(content).to_bytes(2, "little") + bytes(content),
         )
 
@@ -413,7 +444,7 @@ class _MockV5Core:
         """按键目录帧：[index][名长][名]（无类型/单位/值，名长 1~16，UTF-8）"""
         name_b = item["name"].encode("utf-8")
         return build_frame(
-            CmdPost.KeyDirectory, bytes([item["index"], len(name_b)]) + name_b
+            CmdPost.KeyColumn, bytes([item["index"], len(name_b)]) + name_b
         )
 
     def _value_frame(self, pack: list[dict], t_ms: int) -> bytes:
@@ -454,7 +485,7 @@ class _MockV5Core:
                 elif key == "key":
                     self._emit(self._key_table_frame(item))
                 else:
-                    post = CmdPost.TunableDirectory if key == "tunable" else CmdPost.MonitorDirectory
+                    post = CmdPost.TunableColumn if key == "tunable" else CmdPost.MonitorColumn
                     self._emit(self._table_frame(item, post))
             if not d["q"] and d["pending"]:
                 d["pending"] = False

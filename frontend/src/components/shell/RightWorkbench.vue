@@ -59,14 +59,18 @@
       <MonitorCard v-else-if="selectedMonitorIndex !== null" />
     </div>
 
-    <!-- 常驻停车条：贴最底部、占满整行；有停车命令才出现（v-if），出现即所有标签/视图常驻。
-         文案用下位机命令目录里的中文名，不硬编码；目录里登记了多条停车特化命令时
-         flex 平分各占 1/x，截断不溢出，全名看 hover -->
-    <div v-if="stopCmds.length" class="right-work__stop">
+    <!-- 常驻停车条：贴最底部、占满整行，所有标签/视图常驻。
+         固定 STOP ALL 在前（后端模式置 abort + 清队列 + 全停；直连模式连发所有 stop）；
+         后面是按目录渲染的单项停车，文案用下位机目录中文名，不硬编码。
+         目录里登记多条停车特化命令时 flex 平分各占 1/x，截断不溢出，全名看 hover -->
+    <div class="right-work__stop">
+      <button class="stop-btn wire-btn wire-btn--danger" :disabled="!connected" title="紧急停车 + 清脚本" @click="onStopAll">
+        STOP ALL
+      </button>
       <button
         v-for="c in stopCmds"
         :key="c.index"
-        class="stop-btn"
+        class="stop-btn wire-btn wire-btn--danger"
         :disabled="!connected"
         :title="c.name"
         @click="onStop(c)"
@@ -88,7 +92,7 @@ import MonitorDetail from '@/components/params/MonitorDetail.vue'
 import TunableCard from '@/components/params/TunableCard.vue'
 import MonitorCard from '@/components/params/MonitorCard.vue'
 import KeyMapPanel from '@/components/keys/KeyMapPanel.vue'
-import { type CmdDirItem } from '@/services/protocol'
+import { type CmdColumnItem } from '@/services/protocol'
 import {
   connected,
   focusCh,
@@ -97,6 +101,7 @@ import {
   selectedMonitorIndex,
   selectedTunableIndex,
   sendCommand,
+  stopAll,
   stopCmds,
   view,
   type RightTab,
@@ -174,10 +179,15 @@ const showDock = computed(
     避免两处各写一遍过滤规则）。文案直接用目录里的中文名——不硬编码，固件改名即跟随；
     目录未到/固件没登记时是空数组，整条不渲染（v-if），不放一个按了没反应的假按钮 */
 
-/** 一键停车：直发对应的停车特化命令（无参）；不依赖任何标签页的选中项 */
-async function onStop(cmd: CmdDirItem): Promise<void> {
+/** 单项停车：直发对应的停车特化命令（无参）；不依赖任何标签页的选中项 */
+async function onStop(cmd: CmdColumnItem): Promise<void> {
   if (!connected.value) return
   await sendCommand(cmd.index, [])
+}
+
+/** STOP ALL：紧急全停（后端模式含清脚本），与单项停车分级 */
+async function onStopAll(): Promise<void> {
+  await stopAll()
 }
 </script>
 
@@ -246,10 +256,6 @@ async function onStop(cmd: CmdDirItem): Promise<void> {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  padding: 10px 12px;
-  background: var(--surface-panel);
-  border: var(--border-panel);
-  border-radius: var(--radius);
   overflow: hidden;
 }
 
@@ -277,7 +283,7 @@ async function onStop(cmd: CmdDirItem): Promise<void> {
 /* 常驻停车条：贴最底部、占满整行；有停车命令才渲染（v-if） */
 .right-work__stop {
   flex-shrink: 0;
-  padding: 12px 14px;
+  padding: 10px 12px;
   background: var(--surface-floating);
   border: var(--border-panel);
   border-radius: var(--radius);
@@ -290,33 +296,11 @@ async function onStop(cmd: CmdDirItem): Promise<void> {
      配下面的截断三件套：字可以被截短，但不许溢出按钮，全名看 hover title */
   flex: 1 1 0;
   min-width: 0;
-  height: 34px;
-  font-size: 15px;
-  font-family: inherit;
-  font-weight: 700;
+  height: 30px;
+  font-size: 14px;
   letter-spacing: 2px;
-  color: #fff;
-  background: var(--status-danger);
-  border: none;
-  border-radius: var(--radius);
-  cursor: pointer;
-  box-shadow: var(--glow-danger);
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-}
-
-.stop-btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-  box-shadow: none;
-}
-
-/* hover 红→深红（同色系加深一档）：全局 button:hover 的背景是 --surface-hover
-   （10% 半透明青），叠在纯红底上会发浑；这里显式覆写成 --danger-deep 实底，
-   发光仍用 danger 红。resting 态的亮红是急停语义，不动 */
-.stop-btn:not(:disabled):hover {
-  background: var(--danger-deep);
-  box-shadow: var(--glow-danger);
 }
 </style>

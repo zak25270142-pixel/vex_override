@@ -44,11 +44,14 @@ class Config:
     """lag 外推封顶（ms），防时间戳回绕把旧值伪装成新鲜。"""
 
     # ---- 回执 ----
-    max_retries: int
-    """一条下行帧等不到回执时最多重发几次；用完放弃并记日志（防版本不匹配无限重发）。"""
+    wait_response_timeout_ms: float
+    """下行帧发出后静默多久就重发（ms）；100 = 0.1s。"""
+    response_deadline_ms: float
+    """距最近一次固件响应超过多久仍无新响应就放弃（ms）；400 = 0.4s。
+    固件回 retry 会重置该窗口；超时重发不会。"""
     table_resend_rounds: int
-    """目录"对照→补发"外循环最多几轮。每个补发帧自带 max_retries 次重发，
-    但外循环每轮发的都是新帧、预算永远烧不完——不单独数轮次会滚雪球。"""
+    """目录"对照→补发"外循环最多几轮。每个补发帧有自己的确认窗口，
+    但外循环每轮发的都是新帧、总时长不设限——不单独数轮次会滚雪球。"""
 
     # ---- 曲线建议 ----
     max_groups: int
@@ -68,6 +71,8 @@ class Config:
     """同拍合并容差（ms）。下位机一帧带一个时间戳 + N 个监控项，同帧内时刻完全
     相同；同一拍若被拆成多帧发，帧间时刻差也远小于 2ms——超过 2ms 就算下一拍。
     不插值、不最近邻：这是"同拍精确配对"，与 calc 过去的口径一致。"""
+    pytest_dir: str
+    """print_log / 标定数据的默认落盘目录；相对路径按 backend/ 解析，绝对路径原样用。"""
 
     # ---- UDP 发送 ----
     min_gap_ms: float
@@ -82,10 +87,6 @@ class Config:
     截断。整帧上限 = config.max_payload + 3（现值 445 → 448B），两帧就 896B，超过
     本值，所以满长帧一包只能放一帧；只有短帧（订阅、Ping、小 payload 命令）才能
     合包。这是刻意的：拆帧会让固件的解帧假设失效。改大可能超过 MTU 或触发丢包。"""
-    batch_max_acks: int
-    """单数据报内"会产生 Response 的帧"上限（条）。短帧合包时才可能攒到多条：
-    固件在 rx 任务里逐帧直接回、没有回执队列，这里限制一报里的 need_ack 数量，
-    免得回执扎堆、把 ACK 匹配与超时重发挤在同一窗口。改大表现为重发变多。"""
 
     # ---- UDP 接收 ----
     buffer_bytes: int
@@ -93,6 +94,16 @@ class Config:
     max_packet_bytes: int
     """单次 recvfrom 的上限（字节）。整帧最长 448B，一报可并多帧，这里留足余量
     即可；65535 是 UDP 单报文的系统硬上限。"""
+
+    # ---- UDP / WS 监听 ----
+    udp_bind_host: str
+    """UDP 监听地址；"0.0.0.0" = 本机全部网卡。"""
+    udp_bind_port: int
+    """UDP 监听端口，与 Hi3861 侧 SERVER_PORT 一致。"""
+    ws_bind_host: str
+    """WS 设备链路监听地址（不是前端页面用的 8000）。"""
+    ws_bind_port: int
+    """WS 设备链路监听端口；避开后端 8000 与 UDP 的 8888。"""
 
     # ---- 串口识别：换下位机改 JSON ----
     serial_port: str
@@ -146,6 +157,9 @@ class Config:
     udp_pong_timeout_s: float
     """WiFi 下 Pong 超时（秒）要宽得多：Hi3861 UDP 实测 p99 抖动 14.6ms、max 80ms，
     且掉线重连是秒级（STA 断线后 sleep 3s 重连），沿用串口的 300ms 会频繁误判。"""
+    dead_proto_reap_s: float
+    """无链路且无 Pong 超过这么久，判定设备已消失：从 protos 删除其 Proto（连缓存）。
+    重连窗口内只标 offline 不删，避免 Wi-Fi 重启期间丢掉订阅意图与记录。"""
 
 
 # 不设默认值、不做范围检查：文件缺失 / 缺字段 / JSON 写坏都直接抛原始异常，错了当场炸。

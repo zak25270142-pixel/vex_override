@@ -9,25 +9,32 @@
  *
  * 数据约定：
  *   - 后端 → 浏览器：一律 ArrayBuffer。下位机原帧进 FrameParser（store 零改动）；
- *                   上位机内部段 0xE0~0xEF 是后端自己造的独立帧，按 Cmd 先截下来：
- *                   E0 连接状态 / E1 giveup 结论 / E2 脚本曲线建议（见 protocol.decodeUiFrame）。
+ *                   前端帧段 0xE0~0xEF 是后端自己造的独立帧，按 Cmd 先截下来：
+ *                   E0 连接状态 / E1 giveup 结论 / E2 脚本曲线建议（见 protocol.decodeFrontendFrame）。
  *                   目录完整性不再推，前端从透传的目录帧与 Response 自算。
  *   - 浏览器 → 后端：ArrayBuffer 原样协议帧
  *
  * OPEN 之前发出的帧进入待发队列，连接一建立按序 flush，避免「连接中点击/自动拉表」丢命令。
  */
 
-let uiSuggestSeq = 0
+let frontendSuggestSeq = 0
+
+/** 当前要连的设备 id：由设备页点击设定，WS 建立时拼进 query。未选择就不允许建 WS。 */
+let deviceTarget: string | null = null
+export function setDeviceTarget(id: string | null): void {
+  deviceTarget = id
+}
 
 import type {
   ConnState,
-  DirStats,
+  ColumnStats,
+  ColumnTable,
   PortProbe,
   SerialTransport,
   TransportCallbacks,
 } from './transport'
 import { loadPrefs } from './persist'
-import { decodeUiFrame, UiState } from './protocol'
+import { CmdGet, decodeFrontendFrame, FrontendState } from './protocol'
 
 const CONNECT_TIMEOUT_MS = 5000
 
@@ -72,7 +79,7 @@ export function shortBackendUrl(url: string): string {
 }
 
 /** WS 地址 → HTTP base（同 host，ws→http / wss→https），供 /api/* 使用 */
-function apiBaseOf(wsUrl: string): string {
+export function apiBaseOf(wsUrl: string): string {
   try {
     const u = new URL(wsUrl)
     return `${u.protocol === 'wss:' ? 'https:' : 'http:'}//${u.host}`
@@ -81,13 +88,47 @@ function apiBaseOf(wsUrl: string): string {
   }
 }
 
-/** 连上后拉一次目录完整性初值（HTTP GET /api/dirs）。
- *  后端没起来/接口不可用时返回 null，不打扰界面 */
-export async function fetchDirStatus(): Promise<DirStats | null> {
+/** 调后端 HTTP POST（同 WS 的 host，路径以 / 开头）。STOP ALL 走这里置 abort + 全停 */
+export async function postApi(path: string): Promise<void> {
+  await fetch(`${apiBaseOf(currentWsUrl())}${path}`, { method: 'POST' })
+}
+
+/** /api/status/{id}/columns 的 column 键是目录请求命令字（JSON 里为字符串），值 [complete, "received/expected"] */
+const COLUMN_BY_CMD: Record<string, ColumnTable> = {
+  [CmdGet.RequestTunable]: 'tunable',
+  [CmdGet.RequestMonitor]: 'monitor',
+  [CmdGet.RequestCommand]: 'cmd',
+  [CmdGet.RequestKeyColumn]: 'key',
+}
+
+/** 连上后从 /api/status/{device}/columns 取一次目录完整性初值。
+ *  后端没起来/字段缺失时返回 null，不打扰界面；只映射后端确实给了的项。 */
+export async function fetchColumnStatus(): Promise<Partial<ColumnStats> | null> {
+  if (deviceTarget === null) return null
   try {
-    const r = await fetch(`${apiBaseOf(currentWsUrl())}/api/dirs`)
+    const r = await fetch(
+      `${apiBaseOf(currentWsUrl())}/api/status/${encodeURIComponent(deviceTarget)}/columns`,
+    )
     if (!r.ok) return null
-    return (await r.json()) as DirStats
+    const data = (await r.json()) as { column?: Record<string, [boolean, string]> } | null
+    const raw = data?.column
+    if (!raw || typeof raw !== 'object') return null
+    const result: Partial<ColumnStats> = {}
+    for (const [cmd, pair] of Object.entries(raw)) {
+      const table = COLUMN_BY_CMD[cmd]
+      if (!table || !Array.isArray(pair) || typeof pair[1] !== 'string') continue
+      const parts = pair[1].split('/')
+      const received = Number(parts[0])
+      if (!Number.isFinite(received)) continue
+      const expected = parts[1] === '?' ? null : Number(parts[1])
+      const validExpected = expected !== null && Number.isFinite(expected) ? expected : null
+      result[table] = {
+        expected: validExpected,
+        received,
+        complete: validExpected !== null && received === validExpected,
+      }
+    }
+    return Object.keys(result).length > 0 ? result : null
   } catch {
     return null
   }
@@ -128,20 +169,11 @@ export class WsTransport implements SerialTransport {
     return currentWsUrl()
   }
 
-  /** 让 Backend 去连下位机；串口探测阻塞交给后端重连线程，前端不等结果 */
-  private async askBackendConnect(wsUrl: string): Promise<void> {
-    try {
-      await fetch(`${apiBaseOf(wsUrl)}/api/connect`, { method: 'POST' })
-    } catch {
-      // 后端还没起来/网络闪断时静默，WS 建链失败会走正常 error 上报
-    }
-  }
-
   async connect(_baudRate: number, _probe?: PortProbe): Promise<void> {
     if (this.ws?.readyState === WebSocket.OPEN) return
-    const url = currentWsUrl()
-    this.cb.onStatus('connecting', `连接后端 ${url} …`)
-    await this.askBackendConnect(url)
+    if (deviceTarget === null) throw new Error('请先在设备页选择一台设备')
+    const url = `${currentWsUrl()}?device=${encodeURIComponent(deviceTarget)}`
+    this.cb.onStatus('connecting', `连接设备 ${deviceTarget} …`)
     await new Promise<void>((resolve, reject) => {
       const ws = openWs(url)
       ws.binaryType = 'arraybuffer'
@@ -151,7 +183,7 @@ export class WsTransport implements SerialTransport {
         settled = true
         ws.onopen = ws.onerror = null
         ws.close()
-        reject(new Error(`连接后端超时：${url}（确认 uvicorn 已启动、手机与电脑同网段）`))
+        reject(new Error(`连接设备超时：${url}`))
       }, CONNECT_TIMEOUT_MS)
 
       ws.onopen = () => {
@@ -162,7 +194,7 @@ export class WsTransport implements SerialTransport {
         // 连接建立前积压的请求（自动拉目录等）一次性按序补发
         for (const f of this.pending) ws.send(this.toBuffer(f))
         this.pending = []
-        this.cb.onStatus('connected', `已连接后端 ${url}`)
+        this.cb.onStatus('connected', `已连接设备 ${deviceTarget}`)
         resolve()
       }
       ws.onerror = () => {
@@ -170,37 +202,37 @@ export class WsTransport implements SerialTransport {
         if (settled) return
         settled = true
         window.clearTimeout(timer)
-        reject(new Error(`后端连接错误：${url}（uvicorn 未启动或地址不对）`))
+        reject(new Error(`设备连接错误：${url}（后端未启动或设备 id 无效）`))
       }
       ws.onclose = () => {
         this.ws = null
-        this.cb.onStatus('error', '后端已断开')
+        this.cb.onStatus('error', '设备连接已断开')
       }
       ws.onmessage = (ev) => {
         if (ev.data instanceof ArrayBuffer) {
           const d = new Uint8Array(ev.data)
-          // 上位机内部段（0xE0~0xEF）是后端自己造的完整帧，独立消息；
+          // 前端帧段（0xE0~0xEF）是后端自己造的完整帧，独立消息；
           // 先截下来按 Cmd 分流，其余原样交给 FrameParser（与直连串口一致）。
-          const ui = decodeUiFrame(d)
-          if (ui) {
-            if (ui.kind === 'uiStatus') {
+          const frontend = decodeFrontendFrame(d)
+          if (frontend) {
+            if (frontend.kind === 'frontendStatus') {
               const state: ConnState =
-                ui.state === UiState.Connected
+                frontend.state === FrontendState.Connected
                   ? 'connected'
-                  : ui.state === UiState.Error
+                  : frontend.state === FrontendState.Error
                     ? 'error'
                     : 'connecting'
               const message =
                 state === 'connected' ? '已连接 V5' : state === 'error' ? '连接失败' : '正在连接…'
               this.cb.onStatus(state, message)
-            } else if (ui.kind === 'uiAlert') {
-              this.cb.onAlert?.({ cmd: ui.cmd })
+            } else if (frontend.kind === 'frontendAlert') {
+              this.cb.onAlert?.({ cmd: frontend.cmd })
             } else {
               this.cb.onChartSuggest?.({
-                id: `ui-${++uiSuggestSeq}`,
-                groups: ui.groups,
-                source: ui.source,
-                note: ui.note,
+                id: `frontend-${++frontendSuggestSeq}`,
+                groups: frontend.groups,
+                source: frontend.source,
+                note: frontend.note,
               })
             }
             return
@@ -220,7 +252,7 @@ export class WsTransport implements SerialTransport {
     }
     this.ws = null
     this.pending = []
-    this.cb.onStatus('idle', '已断开后端')
+    this.cb.onStatus('idle', '已断开设备')
   }
 
   async send(data: Uint8Array): Promise<void> {

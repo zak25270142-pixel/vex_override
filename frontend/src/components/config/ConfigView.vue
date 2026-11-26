@@ -1,15 +1,11 @@
 <template>
   <!-- 页面5：配置。当前只有按键映射一组，后续按组追加 section -->
   <div class="config">
-    <section class="config__group">
-      <header class="config__group-head">
-        <strong class="config__group-name">按键与命令</strong>
-        <small class="config__group-desc"
-          >把键盘、鼠标点击与触屏映射到按键表项；停车命令也在这里单击下发</small
-        >
-      </header>
-      <KeyMapPanel variant="desktop" />
-    </section>
+    <KeyMapPanel variant="desktop">
+      <template #title>
+        <span class="config__title">按键与命令</span>
+      </template>
+    </KeyMapPanel>
   </div>
 </template>
 
@@ -24,44 +20,9 @@ import KeyMapPanel from '@/components/keys/KeyMapPanel.vue'
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  padding-right: 2px;
+  gap: 0;
 }
 
-/* 大外框撑满可用高度；内容超出时在 KeyMapPanel 内滚动，不让整页出现第二层滚动。
-   全页只有这一层浮起表面（surface-panel），内部列表/行不再叠底色 */
-.config__group {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  border: var(--border-panel);
-  border-radius: var(--radius);
-  background: var(--surface-panel);
-  padding: 14px;
-}
-
-.config__group > .keymap {
-  flex: 1;
-  min-height: 0;
-}
-
-.config__group-head {
-  flex: none;
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-  flex-wrap: wrap;
-  margin-bottom: 10px;
-}
-
-.config__group-name {
-  color: var(--text-primary);
-  font-size: 14px;
-}
-
-.config__group-desc {
-  color: var(--text-muted);
-  font-size: 12px;
-}
+/* 标题经 #title 插槽进按键面板头部；slot 内容带本组件 scopeId，样式留在这里 */
+.config__title { font-size: 12px; font-weight: 700; letter-spacing: 0.12em; color: var(--text-secondary); }
 </style>

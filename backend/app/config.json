@@ -10,7 +10,8 @@
   "fw_lag_stale_ms": 300,
   "fw_lag_extrapolate_cap_ms": 60000,
 
-  "max_retries": 3,
+  "wait_response_timeout_ms": 100,
+  "response_deadline_ms": 400,
   "table_resend_rounds": 3,
 
   "max_groups": 4,
@@ -18,15 +19,19 @@
 
   "max_frames": 5000,
   "same_tick_ms": 2.0,
+  "pytest_dir": "pytest",
 
   "min_gap_ms": 2,
   "batch_window_s": 0.005,
   "batch_max_bytes": 480,
-  "batch_max_acks": 6,
 
   "buffer_bytes": 4194304,
   "max_packet_bytes": 65535,
 
+  "udp_bind_host": "0.0.0.0",
+  "udp_bind_port": 8888,
+  "ws_bind_host": "0.0.0.0",
+  "ws_bind_port": 8889,
   "serial_port": "",
   "serial_match_vids": ["0x2888"],
   "serial_match_desc": ["vex", "user"],
@@ -45,5 +50,7 @@
   "last_peer_retry_budget_s": 1.5,
 
   "pong_timeout_s": 0.3,
-  "udp_pong_timeout_s": 2.0
+  "udp_pong_timeout_s": 2.0,
+
+  "dead_proto_reap_s": 300.0
 }

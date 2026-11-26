@@ -7,6 +7,7 @@ parser 是纯解帧器：只测帧边界（长度试算/校验/重同步），
 from __future__ import annotations
 
 import struct
+from functools import partial
 
 from app.config import CONFIG
 from app.protocol import (
@@ -17,19 +18,19 @@ from app.protocol import (
     decode_response,
     decode_value,
     encode_value,
-    is_ack_tracked,
-    ping,
-    request_command,
-    request_monitor,
-    request_tunable,
+    build_frame,
     RespStatus,
     get_bit,
     get_low,
     respond_info_len,
-    subscribe,
 )
 
-from debug.mock_v5 import build_response
+from debug.mock_v5 import build_response, request_column, subscribe
+
+# 目录请求便捷别名：request_column 绑定各自命令字
+request_tunable = partial(request_column, CmdGet.RequestTunable)
+request_monitor = partial(request_column, CmdGet.RequestMonitor)
+request_command = partial(request_column, CmdGet.RequestCommand)
 
 
 def _rec(frames: list):
@@ -45,7 +46,7 @@ def _frame(cmd: int, payload: bytes) -> bytes:
 
 
 def test_build_ping():
-    f = ping()
+    f = build_frame(CmdGet.Ping)
     assert list(f) == [0xA5, 0xFF, 0xFF]
 
 
@@ -101,7 +102,7 @@ def test_parser_monitor_value_zero_len_resyncs():
     frames: list[tuple[int, bytes]] = []
     p = FrameParser()
     # 错位场景：A5 02 00 之后粘一个正常 Pong，应立即重同步并解出 Pong
-    p.feed(bytes([0xA5, CmdPost.MonitorValue, 0x00]) + ping(), _rec(frames))
+    p.feed(bytes([0xA5, CmdPost.MonitorValue, 0x00]) + build_frame(CmdGet.Ping), _rec(frames))
     assert frames == [(CmdPost.Pong, b"")], frames
 
 
@@ -132,7 +133,7 @@ def test_parser_response_len_prefix():
     p = FrameParser()
     body = bytes([3, 0, 0x00, 9])  # L=3 / echo_cmd=0 / ok / echo=9
     f = _frame(CmdPost.Response, body)
-    p.feed(f + ping(), _rec(frames))
+    p.feed(f + build_frame(CmdGet.Ping), _rec(frames))
     assert frames == [(CmdPost.Response, body), (CmdPost.Pong, b"")], frames
 
 
@@ -141,9 +142,9 @@ def test_parser_key_directory():
     frames: list[tuple[int, bytes]] = []
     p = FrameParser()
     body = bytes([2, 3]) + b"ABC"
-    f = _frame(CmdPost.KeyDirectory, body)
-    p.feed(f + ping(), _rec(frames))
-    assert frames == [(CmdPost.KeyDirectory, body), (CmdPost.Pong, b"")], frames
+    f = _frame(CmdPost.KeyColumn, body)
+    p.feed(f + build_frame(CmdGet.Ping), _rec(frames))
+    assert frames == [(CmdPost.KeyColumn, body), (CmdPost.Pong, b"")], frames
 
 
 def _monitor_table_frame(index: int, name: str, unit: str, value: float) -> bytes:
@@ -154,7 +155,7 @@ def _monitor_table_frame(index: int, name: str, unit: str, value: float) -> byte
         bytes([index, ValueType.Float, 0, len(nb)]) + nb + bytes([len(ub)]) + ub
         + struct.pack("<f", value)
     )
-    return _frame(CmdPost.MonitorDirectory, payload)
+    return _frame(CmdPost.MonitorColumn, payload)
 
 
 def test_parser_directory_framing():
@@ -164,15 +165,15 @@ def test_parser_directory_framing():
     f = _monitor_table_frame(2, "左0转速", "rpm", 0.0)
     p.feed(f[:6], _rec(frames))  # 名字都没收全：定不了长
     assert frames == []
-    p.feed(f[6:] + ping(), _rec(frames))
-    assert frames == [(CmdPost.MonitorDirectory, f[2:-1]), (CmdPost.Pong, b"")], frames
+    p.feed(f[6:] + build_frame(CmdGet.Ping), _rec(frames))
+    assert frames == [(CmdPost.MonitorColumn, f[2:-1]), (CmdPost.Pong, b"")], frames
 
 
 def _str_table_frame(index: int, name: str) -> bytes:
     """str 目录项：[index][type=10][tag][名长][名][单位长0]——值宽0，帧到单位段即止"""
     nb = name.encode("utf-8")
     payload = bytes([index, 10, 0, len(nb)]) + nb + bytes([0])
-    return _frame(CmdPost.MonitorDirectory, payload)
+    return _frame(CmdPost.MonitorColumn, payload)
 
 
 def test_parser_directory_str_zero_width():
@@ -180,13 +181,13 @@ def test_parser_directory_str_zero_width():
     frames: list[tuple[int, bytes]] = []
     p = FrameParser()
     f = _str_table_frame(5, "模式名")
-    p.feed(f + ping(), _rec(frames))
-    assert frames == [(CmdPost.MonitorDirectory, f[2:-1]), (CmdPost.Pong, b"")], frames
+    p.feed(f + build_frame(CmdGet.Ping), _rec(frames))
+    assert frames == [(CmdPost.MonitorColumn, f[2:-1]), (CmdPost.Pong, b"")], frames
     frames.clear()
     p.feed(f[:7], _rec(frames))  # 半帧
     assert frames == []
     p.feed(f[7:], _rec(frames))
-    assert frames == [(CmdPost.MonitorDirectory, f[2:-1])], frames
+    assert frames == [(CmdPost.MonitorColumn, f[2:-1])], frames
 
 
 def test_parser_cmd_directory_framing():
@@ -198,18 +199,18 @@ def test_parser_cmd_directory_framing():
         bytes([0x80, tag, 2]) + b"mk" + bytes([1, ValueType.Float, 1]) + b"a"
         + struct.pack("<ff", -10.0, 10.0)
     )
-    f = _frame(CmdPost.CMDDirectory, len(content).to_bytes(2, "little") + content)
+    f = _frame(CmdPost.CMDColumn, len(content).to_bytes(2, "little") + content)
     p.feed(f[:4], _rec(frames))
     assert frames == []
     p.feed(f[4:], _rec(frames))
-    assert frames == [(CmdPost.CMDDirectory, f[2:-1])], frames
+    assert frames == [(CmdPost.CMDColumn, f[2:-1])], frames
 
 
 def test_parser_unknown_cmd_resyncs():
     """不认识的命令字：回找帧头，不猜长度硬跳（后续正常帧不受影响）。"""
     frames: list[tuple[int, bytes]] = []
     p = FrameParser()
-    p.feed(bytes([CONFIG.frame_head, 0x07, 0x00]) + ping(), _rec(frames))
+    p.feed(bytes([CONFIG.frame_head, 0x07, 0x00]) + build_frame(CmdGet.Ping), _rec(frames))
     assert frames == [(CmdPost.Pong, b"")], frames
 
 
@@ -220,14 +221,14 @@ def test_parser_overflow_resyncs():
     # 目录帧试算出 519B 总长（>445）：名长/单位长都顶格
     payload = bytes([0, ValueType.Float, 0, 255]) + b"n" * 255 + bytes([255]) + b"u" * 255
     payload += bytes(200)  # 继续灌，逼 len 撞 445
-    p.feed(bytes([CONFIG.frame_head, CmdPost.MonitorDirectory]) + payload + ping(), _rec(frames))
+    p.feed(bytes([CONFIG.frame_head, CmdPost.MonitorColumn]) + payload + build_frame(CmdGet.Ping), _rec(frames))
     assert frames == [(CmdPost.Pong, b"")], frames
 
 
 def test_parser_bad_checksum_and_half_frame():
     frames: list[tuple[int, bytes]] = []
     p = FrameParser()
-    good = ping()
+    good = build_frame(CmdGet.Ping)
     p.feed(bytes([0xA5, 0xFF, 0x00]), _rec(frames))  # 校验错
     assert not frames
     # 半帧分两次喂也能拼起来
@@ -273,10 +274,10 @@ def test_parser_response_framing():
 def test_parser_response_short_len_resyncs():
     """payloadlen<2（0/1）= 流错位：回找帧头，不吞后续字节（同监控值帧 payloadlen==0 规则）。"""
     frames: list[tuple[int, bytes]] = []
-    FrameParser().feed(bytes([0xA5, CmdPost.Response, 0x00]) + ping(), _rec(frames))
+    FrameParser().feed(bytes([0xA5, CmdPost.Response, 0x00]) + build_frame(CmdGet.Ping), _rec(frames))
     assert frames == [(CmdPost.Pong, b"")], frames
     frames.clear()
-    FrameParser().feed(bytes([0xA5, CmdPost.Response, 0x01, 0x82]) + ping(), _rec(frames))
+    FrameParser().feed(bytes([0xA5, CmdPost.Response, 0x01, 0x82]) + build_frame(CmdGet.Ping), _rec(frames))
     assert frames == [(CmdPost.Pong, b"")], frames
 
 
@@ -327,8 +328,8 @@ def test_response_ok_info():
     f = build_response(CmdGet.RequestMonitor, b"", 0x00)
     assert decode_response(f[2:-1]) == (CmdGet.RequestMonitor, b"", 0x00, b"")
     # 目录部分补发的回显 [len][0]：末字节 0x00 也不会把 status 误读成 info
-    f = build_response(CmdGet.RequestKeyDir, bytes([1, 0]), 0xC1)
-    assert decode_response(f[2:-1]) == (CmdGet.RequestKeyDir, bytes([1, 0]), 0xC1, b"")
+    f = build_response(CmdGet.RequestKeyColumn, bytes([1, 0]), 0xC1)
+    assert decode_response(f[2:-1]) == (CmdGet.RequestKeyColumn, bytes([1, 0]), 0xC1, b"")
     # info 是二进制：按字节保留，不按 UTF-8 解
     f3 = build_response(CmdGet.RequestTunable, echo, 0x80, b"\x3f")
     assert decode_response(f3[2:-1])[3] == b"\x3f"
@@ -372,7 +373,7 @@ def test_request_dir_indices():
 def test_response_err_names():
     """status 位域与 RespStatus 枚举（与固件 communication.h / protocol.ts 同名同值）。
 
-    中文名映射已内联进 hub 结算处的 match case，这里只锁住协议契约本身。
+    中文名映射已内联进 proto 结算处的 match case，这里只锁住协议契约本身。
     """
     assert int(RespStatus.ok) == 0x00
     assert get_bit(0b10100000, 7) == 1 and get_bit(0b10100000, 6) == 0
@@ -392,15 +393,6 @@ def test_response_err_names():
     assert len(RespStatus) == 10
 
 
-def test_is_ack_tracked():
-    """跟踪面：目录请求/订阅/调参写入 + 动作命令段；Ping 不跟踪（Pong 即确认）。"""
-    for c in (CmdGet.RequestTunable, CmdGet.RequestMonitor, CmdGet.RequestCommand,
-              CmdGet.Subscribe, CmdGet.SetTunable, 0x80, 0x9F):
-        assert is_ack_tracked(c), hex(c)
-    for c in (CmdGet.Ping, 0x7F, 0xA0):
-        assert not is_ack_tracked(c), hex(c)
-
-
 def test_request_monitor():
     f = request_monitor()
     assert f[0] == 0xA5 and f[1] == 0x01 and f[2] == 0x00 and f[3] == 0x01  # [len=0] 全量
@@ -415,8 +407,8 @@ if __name__ == "__main__":
     test_parser_pong()
     test_parser_monitor_value_zero_len_resyncs()
     test_parser_monitor_value_framing()
-    test_parser_echo_type_prefix()
-    test_parser_echo_bad_type_resyncs()
+    test_parser_response_len_prefix()
+    test_parser_key_directory()
     test_parser_directory_framing()
     test_parser_directory_str_zero_width()
     test_parser_cmd_directory_framing()
@@ -433,6 +425,5 @@ if __name__ == "__main__":
     test_response_str_mode()
     test_request_dir_indices()
     test_response_err_names()
-    test_is_ack_tracked()
     test_request_monitor()
     print("all protocol tests passed")

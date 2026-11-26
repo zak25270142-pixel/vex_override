@@ -185,7 +185,7 @@ const mockCommands: MockCmd[] = [
 ]
 
 /** 拼动作命令目录帧：[内容长度2B][命令字][tag][名长][名][参数量]([类型][字段名长][字段名])×N[bit7=1时:(min,max)×N] */
-function cmdDirectoryFrame(c: MockCmd): Uint8Array {
+function cmdColumnFrame(c: MockCmd): Uint8Array {
   const enc = new TextEncoder()
   const body: number[] = [c.index, c.tag]
   const nameBytes = [...enc.encode(c.name)]
@@ -202,7 +202,7 @@ function cmdDirectoryFrame(c: MockCmd): Uint8Array {
     })
   // payload 头 2B = 后续内容长度（小端）
   const payload = [body.length & 0xff, (body.length >> 8) & 0xff, ...body]
-  return frame(CmdPost.CMDDirectory, payload)
+  return frame(CmdPost.CMDColumn, payload)
 }
 
 /** 用户命令段边界（与固件 communication.h 的 CMD_BASE 一致）：0x80~0x9F */
@@ -225,7 +225,7 @@ function frame(cmd: number, payload: number[]): Uint8Array {
 
 /** 拼调参/监控目录帧：[index][type][tag][名长][名][单位长][单位][值]，与真机 send_column 同构。
     entries 显式带 index：全量取表内位置，补发取请求指定的下标 */
-function directoryFrames(cmd: number, entries: [number, MockItem][]): Uint8Array[] {
+function columnFrames(cmd: number, entries: [number, MockItem][]): Uint8Array[] {
   return entries.map(([i, it]) => {
     const enc = new TextEncoder()
     const nameBytes = [...enc.encode(it.name)]
@@ -291,7 +291,7 @@ export class MockTransport implements SerialTransport {
     const respond = (echoPayload: number[], status = RespStatus.ok) =>
       this.emit(buildResponse(cmd, echoPayload, status))
     /** 目录请求 [len][index...]：len=0 全量，非0=补发指定下标；越界返回 null（整帧拒绝） */
-    const parseDirReq = (total: number): { indices: number[]; echo: number[] } | null => {
+    const parseColumnReq = (total: number): { indices: number[]; echo: number[] } | null => {
       const len = data[2] ?? 0
       const indices =
         len === 0
@@ -301,31 +301,31 @@ export class MockTransport implements SerialTransport {
       return { indices, echo: Array.from(data.subarray(2, data.length - 1)) }
     }
     /** 收到即回：整表 0x80 + 1B 表项数，局部 0x00 */
-    const respondDir = (echo: number[], count: number) =>
+    const respondColumn = (echo: number[], count: number) =>
       this.emit(buildResponse(cmd, echo, echo[0] === 0 ? RespStatus.ok_info : RespStatus.ok,
         echo[0] === 0 ? [count & 0xff] : []))
     /** burst 发完：仅 OK、无回显的传完通知，触发上位机完整性对照 */
-    const respondDirDone = () => this.emit(buildResponse(cmd, [], RespStatus.ok))
-    const rejectDir = () => respond(Array.from(data.subarray(2, data.length - 1)), RespStatus.index_error)
+    const respondColumnDone = () => this.emit(buildResponse(cmd, [], RespStatus.ok))
+    const rejectColumn = () => respond(Array.from(data.subarray(2, data.length - 1)), RespStatus.index_error)
     if (cmd === CmdGet.RequestTunable) {
-      const req = parseDirReq(tunableItems.length)
-      if (!req) return rejectDir()
-      respondDir(req.echo, tunableItems.length)
-      directoryFrames(
-        CmdPost.TunableDirectory,
+      const req = parseColumnReq(tunableItems.length)
+      if (!req) return rejectColumn()
+      respondColumn(req.echo, tunableItems.length)
+      columnFrames(
+        CmdPost.TunableColumn,
         req.indices.map((i) => [i, tunableItems[i]!] as [number, MockItem]),
       ).forEach((f) => this.emit(f))
-      respondDirDone()
+      respondColumnDone()
     } else if (cmd === CmdGet.RequestMonitor) {
-      const req = parseDirReq(monitorItems.length)
-      if (!req) return rejectDir()
-      respondDir(req.echo, monitorItems.length)
-      directoryFrames(
-        CmdPost.MonitorDirectory,
+      const req = parseColumnReq(monitorItems.length)
+      if (!req) return rejectColumn()
+      respondColumn(req.echo, monitorItems.length)
+      columnFrames(
+        CmdPost.MonitorColumn,
         req.indices.map((i) => [i, monitorItems[i]!] as [number, MockItem]),
       ).forEach((f) => this.emit(f))
       this.startTimers()
-      respondDirDone()
+      respondColumnDone()
     } else if (cmd === CmdGet.Subscribe) {
       // [index][tag]，与真机 merge_subscribe_tag 同语义：
       // 只合并上位机的 SUB/FAST 两位，GETTER/KIND 等本机位保留；bit7=0 即退订；index=0xFF 全部生效
@@ -350,12 +350,12 @@ export class MockTransport implements SerialTransport {
       respond(Array.from(data.subarray(2, data.length - 1)), RespStatus.ok)
     } else if (cmd === CmdGet.RequestCommand) {
       // 命令目录：按请求的下标逐条发（全量=全部），分拍发出，模拟真机分批轮转；末批后回 OK+总条数
-      const req = parseDirReq(mockCommands.length)
-      if (!req) return rejectDir()
+      const req = parseColumnReq(mockCommands.length)
+      if (!req) return rejectColumn()
       req.indices.forEach((slot, k) => {
-        setTimeout(() => this.cb.onData(cmdDirectoryFrame(mockCommands[slot]!)), k * 10)
+        setTimeout(() => this.cb.onData(cmdColumnFrame(mockCommands[slot]!)), k * 10)
       })
-      setTimeout(() => respondDir(req.echo, mockCommands.length), req.indices.length * 10)
+      setTimeout(() => respondColumn(req.echo, mockCommands.length), req.indices.length * 10)
     } else if (cmd >= CMD_USER_MIN && cmd <= CMD_USER_MAX) {
       // 动作命令：演示源不执行真动作，但照真机回 OK 回执
       respond(Array.from(data.subarray(2, data.length - 1)))
