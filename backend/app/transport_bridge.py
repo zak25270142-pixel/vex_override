@@ -131,15 +131,6 @@ class TransportBridge:
         """按 id 取设备会话：访问 protos 的唯一入口，不存在就 KeyError。"""
         return self.protos[proto_id]
 
-    @property
-    def active_proto(self) -> Proto:
-        """最早登记的那台；无设备时懒建 default 供纯内存单测用（就在注册表里）。"""
-        if not self.protos:
-            proto = Proto(self)
-            proto.proto_id = "default"
-            self.protos["default"] = proto
-        return next(iter(self.protos.values()))
-
     def session_connected(self, s: _LinkSession) -> bool:
         if s.mode == MODE_SERIAL:
             return s.ser is not None and s.ser.is_open
@@ -298,7 +289,7 @@ class TransportBridge:
             self.sessions[proto_id] = s
         s.locked = True
         s.last_pong = time.monotonic()
-        proto.last_contact_at = s.last_pong
+        proto.last_recv_at = s.last_pong
         proto._on_link_status(Status.connected)
         proto._resync_link()
         self._start_heartbeat(s)
@@ -334,7 +325,7 @@ class TransportBridge:
         proto = s.proto
         if proto is not None:
             proto._on_link_status(Status.reconnecting)
-            proto._clean_runtime()
+            proto.clean_runtime()
         logger.warning("[失联] %s：%s", s.proto_id, message)
 
     def remove_proto(self, proto_id: str) -> bool:
@@ -358,7 +349,7 @@ class TransportBridge:
             with self._reg_lock:
                 doomed = [
                     pid for pid, p in self.protos.items()
-                    if now - p.last_contact_at > CONFIG.dead_proto_reap_s
+                    if now - p.last_recv_at > CONFIG.dead_proto_reap_s
                 ]
             for pid in doomed:
                 self.remove_proto(pid)
@@ -378,7 +369,7 @@ class TransportBridge:
                 if self.sessions.get(s.proto_id) is not s:
                     break
                 try:
-                    self._send_session(s, build_frame(CmdGet.Ping))
+                    s.proto.send_ping()
                 except Exception as e:
                     self._lost_session(s, f"心跳发送失败: {e}")
                     break
@@ -657,7 +648,7 @@ class TransportBridge:
         """一批字节：原样广播 + 喂该会话自己的解析器。"""
         if s.proto is None:
             return
-        s.proto._broadcast_bytes(chunk)
+        s.proto.broadcast_bytes(chunk)
         s.parser.feed(chunk, lambda cmd, payload: self._frame(s, cmd, payload))
 
     def _frame(self, s: _LinkSession, cmd: int, payload: bytes) -> None:
@@ -666,7 +657,7 @@ class TransportBridge:
             s.last_pong = time.monotonic()
         if s.proto is None:
             return
-        s.proto.last_contact_at = time.monotonic()
+        s.proto.last_recv_at = time.monotonic()
         try:
             s.proto._on_frame(cmd, payload)
         except Exception as e:
@@ -683,17 +674,15 @@ class TransportBridge:
         self._send_session(s, data)
 
     def _send_session(self, s: _LinkSession, data: bytes) -> None:
-        """所有出站的唯一写出点：持写锁，UDP 先等最小间隔。"""
+        """所有出站的唯一写出点：持写锁，UDP 先等最小间隔"""
         with self._tx_lock:
             if s.mode == MODE_UDP:
-                wait = CONFIG.min_gap_ms / 1000.0 - (time.monotonic() - self._last_write_at)
+                wait = CONFIG.min_gap_s - (time.monotonic() - self._last_write_at)
                 if wait > 0:
                     time.sleep(wait)
                 if s.addr is None or self._sock is None:
                     return
                 self._sock.sendto(data, s.addr)
-                if data == build_frame(CmdGet.Ping):
-                    s.ping_sent = True
             elif s.mode == MODE_SERIAL:
                 if s.ser is None:
                     return

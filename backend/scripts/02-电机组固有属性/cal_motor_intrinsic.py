@@ -248,6 +248,7 @@ def search_balance(bl: BackendLink, sides: list, level: float, alpha: float,
 def main() -> None:
     ap = argparse.ArgumentParser(description="电机组固有属性标定（悬空，纯开环）")
     ap.add_argument("--base", default="http://127.0.0.1:8000")
+    ap.add_argument("--device", required=True, help="设备 id（见 /api/status）")
     ap.add_argument("--low", default="0.3,0.5,0.7,0.9,1.1,1.4,1.8",
                     help="Phase A 三台同压细扫档（V），用于找启动电压")
     ap.add_argument("--start", type=float, default=0.0,
@@ -280,7 +281,7 @@ def main() -> None:
                          % (mark, tag_of(i), s.vcmd[i], s.vact[i], s.cur[i], s.rpm[i]))
         return "  " + " | ".join(parts)
 
-    with BackendLink(args.base) as bl:
+    with BackendLink(args.base, args.device) as bl:
         out_dir = bl.out_path("cal_motor_%s" % args.tag)   # 每段一个原始 CSV 的目录
         os.makedirs(out_dir, exist_ok=True)
         bl.stop_move()          # 交出底盘：is_busy 期间 0x84 会被固件丢弃

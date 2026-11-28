@@ -3,7 +3,7 @@
   - csv / meta / png 五种组合各导一份，检查产物齐全、返回体与非法组合
   - 同拍合并：同一时刻的不同项必须落在同一行（与到达顺序无关）
   - 缺项的那拍留空单元格，计入 missing
-  - max_frames（config.json）顶到后丢新帧，log_dropped 计数
+  - 池数×每池行数（config.json）顶到后丢新帧，dropped 计数
 运行: PYTHONPATH=. python debug/test_log_export.py
 """
 
@@ -19,7 +19,7 @@ from app.transport_bridge import TransportBridge
 from app.protocol import Proto
 from app.config import CONFIG
 
-MAX_LOG_FRAMES = CONFIG.max_frames  # 配置 JSON 化后常量搬走了
+MAX_LOG_FRAMES = CONFIG.log_pages * CONFIG.log_page_size  # 总容量 = 池数 × 每池行数
 from app.protocol import ValueType
 
 
@@ -34,7 +34,7 @@ def main() -> None:
     proto = TransportBridge(port="__none__").active_proto
     for i, nm in ((0, "左0转速"), (1, "左0电流"), (2, "右0转速")):
         proto.monitor_table[i] = mon_entry(i, nm, "pct" if "转速" in nm else "A")
-    proto.log_reg.update({0, 1, 2})
+    proto.log.registered.update({0, 1, 2})
     proto._stamp_ms = 1000
     proto.start_log()
 
@@ -115,10 +115,10 @@ def main() -> None:
     # 100Hz 每帧只有 10ms。实测单次 grow 1.99~2.71 ms（5000 行），头几帧新 index
     # 集中到达时一帧能吃掉 13.5 ms——直接打穿串口接收。所以列只在 start_log 定。
     proto.monitor_table[7] = mon_entry(7, "晚登记")
-    proto.log_reg.add(7)                      # 记录已 end_log，这里模拟"中途登记"
+    proto.log.registered.add(7)                      # 记录已 end_log，这里模拟"中途登记"
     proto.start_log()                          # 新的一段：列集合重算，含 7
     proto._record(7, 9.0, 5000)
-    proto.log_reg.add(8)                       # 本段开始后才登记
+    proto.log.registered.add(8)                       # 本段开始后才登记
     proto.monitor_table[8] = mon_entry(8, "更晚")
     proto._record(8, 1.0, 5010)                # 应被丢掉：本段没这一列
     proto.end_log()
@@ -135,29 +135,29 @@ def main() -> None:
         assert "还没登记" in str(e), e
     print("[ok] start_log 前没登记 → 400（不静默记空）")
 
-    # 紧凑列宽：只登记高 index 项时列宽 = len(log_reg)，不按 index 直接寻址
+    # 紧凑列宽：只登记高 index 项时列宽 = len(registered)，不按 index 直接寻址
     hub4 = TransportBridge(port="__none__").active_proto
     hub4.monitor_table[200] = mon_entry(200, "高位项")
-    hub4.log_reg.add(200)
+    hub4.log.registered.add(200)
     hub4._stamp_ms = 0
     hub4.start_log()
-    assert hub4._log_mat.shape[1] == 1, hub4._log_mat.shape
+    assert len(hub4.log.col_by_index) == 1, hub4.log.col_by_index
     hub4._record(200, 3.0, 0)
     hub4.end_log()
     assert hub4.log_frame().columns.tolist() == ["高位项"]
-    print("[ok] 列宽 = len(log_reg) 紧凑（登记 index=200 只占 1 列）")
+    print("[ok] 列宽 = len(registered) 紧凑（登记 index=200 只占 1 列）")
 
     # 上限：MAX_LOG_FRAMES 满后丢新帧，保留开头那一段
     hub2 = TransportBridge(port="__none__").active_proto
     hub2.monitor_table[0] = mon_entry(0, "x")
-    hub2.log_reg.add(0)
+    hub2.log.registered.add(0)
     hub2._stamp_ms = 0
     hub2.start_log()
     for i in range(MAX_LOG_FRAMES + 20):
         hub2._record(0, float(i), i * 10)
-    e = hub2.end_log()
-    assert e["samples"] == MAX_LOG_FRAMES, e
-    assert e["dropped"] == 20, e
+    hub2.end_log()
+    assert hub2.log.stored == MAX_LOG_FRAMES, hub2.log.stored
+    assert hub2.log.dropped == 20, hub2.log.dropped
     assert hub2.log_frame().index[-1] == (MAX_LOG_FRAMES - 1) * 10
     print(f"[ok] 帧上限 {MAX_LOG_FRAMES}（丢新不丢旧，dropped=20）")
 

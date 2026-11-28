@@ -58,6 +58,7 @@ def motor_id(motor: str) -> int:
 def main() -> None:
     ap = argparse.ArgumentParser(description="单台伏安特性与启动电压诊断：细扫起步 + 粗扫 V-v 斜率")
     ap.add_argument("--base", default="http://127.0.0.1:8000")
+    ap.add_argument("--device", required=True, help="设备 id（见 /api/status）")
     ap.add_argument("--motors", default="L0,L1,L2,R0,R1,R2")
     ap.add_argument("--step", type=float, default=0.02, help="升压扫描步长 V（细，扫起步门槛）")
     ap.add_argument("--up-max", type=float, default=1.6, help="升压扫描上限 V")
@@ -77,7 +78,7 @@ def main() -> None:
                for i in range(int(args.vmax / args.down_step) + 1)]
     rows = []
 
-    with BackendLink(args.base) as bl:
+    with BackendLink(args.base, args.device) as bl:
         out_dir = bl.out_path("motor_v_%s" % args.tag)   # 每段一个原始 CSV
         os.makedirs(out_dir, exist_ok=True)
         bl.stop_move()   # 交出底盘：is_busy 期间 0x84 被固件静默拒绝（boot 默认手柄控车）

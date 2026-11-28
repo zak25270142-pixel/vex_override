@@ -8,7 +8,8 @@
   - 后端运行参数（重发 / 攒包 / 探测 / 心跳 / 日志）：改错只影响快慢或丢包。
 
 JSON 没有注释语法，每个字段"为什么是这个数"写在下面的字段说明里；README 的
-配置表再列一遍。字段名与键一一对应，不做别名；代码里只写 CONFIG.<字段>。
+配置表再列一遍。字段名与键一一对应；唯一例外是 *_ms 配置在加载时换算成 *_s
+字段（JSON 继续用毫秒，运行时统一用秒）。代码里只写 CONFIG.<字段>。
 """
 
 import json
@@ -44,10 +45,10 @@ class Config:
     """lag 外推封顶（ms），防时间戳回绕把旧值伪装成新鲜。"""
 
     # ---- 回执 ----
-    wait_response_timeout_ms: float
-    """下行帧发出后静默多久就重发（ms）；100 = 0.1s。"""
-    response_deadline_ms: float
-    """距最近一次固件响应超过多久仍无新响应就放弃（ms）；400 = 0.4s。
+    wait_response_timeout_s: float
+    """下行帧发出后静默多久就重发（秒；JSON 用 wait_response_timeout_ms 配）；0.1 = 100ms。"""
+    response_deadline_s: float
+    """距最近一次固件响应超过多久仍无新响应就放弃（秒；JSON 用 response_deadline_ms 配）；0.4 = 400ms。
     固件回 retry 会重置该窗口；超时重发不会。"""
     table_resend_rounds: int
     """目录"对照→补发"外循环最多几轮。每个补发帧有自己的确认窗口，
@@ -61,12 +62,13 @@ class Config:
     """每组最多几条建议曲线，与 max_groups 同一口径。"""
 
     # ---- 日志 ----
-    max_frames: int
-    """最多存多少拍（宽表的行）。脚本忘了 end_log 会一直攒到内存吃满，超出后
-    "丢新不丢旧"：保留已记录的时间窗完整，事后按窗口统计仍有意义。按拍而不是
-    按样本条数：条数会随登记项数漂移（记 20 项能撑 250s、记 50 项只有 100s），
-    语义说不清；帧数才是"最长记多久"。100Hz 下 5000 帧 = 50 秒。内存不再是
-    约束：宽表一格 8 B，50 列 × 5000 帧 = 2 MB，给到 3 万帧也才 12 MB。"""
+    log_pages: int
+    """记录池个数（分块宽表的块数）。写入用 page/record 两个只增计数定位，
+    record 满回零并 page+1，page 到本值即池用尽、record 转而累计 drop。
+    总容量 = log_pages × log_page_size。"""
+    log_page_size: int
+    """每个记录池的行数（拍数）。按需建池：写到才分配一块，短段不吃满总容量。
+    总容量 = log_pages × log_page_size，例 20×500 = 1 万拍（100Hz 下 100s）。"""
     same_tick_ms: float
     """同拍合并容差（ms）。下位机一帧带一个时间戳 + N 个监控项，同帧内时刻完全
     相同；同一拍若被拆成多帧发，帧间时刻差也远小于 2ms——超过 2ms 就算下一拍。
@@ -75,8 +77,9 @@ class Config:
     """print_log / 标定数据的默认落盘目录；相对路径按 backend/ 解析，绝对路径原样用。"""
 
     # ---- UDP 发送 ----
-    min_gap_ms: float
-    """两个数据报之间的最小发送间隔（ms）。只约束 UDP 数据报；串口 / WS 是字节流，
+    min_gap_s: float
+    """两个数据报之间的最小发送间隔（秒；JSON 用 min_gap_ms 配）；0.002 = 2ms。
+    只约束 UDP 数据报；串口 / WS 是字节流，
     不等待。实测 448B 单包在 2/3/5ms 间隔下丢 1.25% / 2.75% / 1.50%，所以下限取
     2ms。改小表现为丢包变多，不是报错。"""
     batch_window_s: float
@@ -109,6 +112,8 @@ class Config:
     serial_port: str
     """指定串口名（COM5 / /dev/ttyACM0），空串 = 不指定。指定后不再看 vid / desc，
     只打开这个口试 Pong；本机没有这个口也会去试（打开失败只记一条 warning）。"""
+    serial_baud: int
+    """打开串口时的波特率。V5 CDC 虚拟口忽略此值（USB 全速跑），接普通串口设备按实际改。"""
     serial_match_vids: list[str]
     """自动探测认可的 USB VID，写十六进制字符串（"0x2888"），使用点转 int。命中
     即用，不再退到 desc。接普通串口设备换成对应芯片的 VID（CH340 / CP210x 等）。"""
@@ -163,4 +168,12 @@ class Config:
 
 
 # 不设默认值、不做范围检查：文件缺失 / 缺字段 / JSON 写坏都直接抛原始异常，错了当场炸。
-CONFIG = Config(**json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
+def _load() -> Config:
+    """读 JSON 并换算单位：JSON 用毫秒好写，运行时统一成秒。"""
+    raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    for key in ("wait_response_timeout", "response_deadline", "min_gap"):
+        raw[key + "_s"] = raw.pop(key + "_ms") / 1000.0
+    return Config(**raw)
+
+
+CONFIG = _load()

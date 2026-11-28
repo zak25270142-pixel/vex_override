@@ -18,19 +18,19 @@ FastAPI 入口：
 串口在 app/config.json 的 serial_port 里指定（空串 = 自动 Ping 探测）
 """
 
-import logging 
-import os
+import asyncio
+import logging
 from contextlib import asynccontextmanager # 异步上下文管理器（自动收车收尾）
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware # CORS 中间件（允许跨域）
-from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field 
+from pydantic import BaseModel, Field
 
 from .config import CONFIG
 from .transport_bridge import TransportBridge
 from .protocol import CmdGet, CmdType, Proto
+from . import service
 
 logging.basicConfig(
     level=logging.INFO,
@@ -38,26 +38,17 @@ logging.basicConfig(
 )
 logger = logging.getLogger("vex.main")
 
-# 环境变量都只在启动时读一次，运行中改无效；串口名与识别依据在 config.json
-V5_BAUD = int(os.environ.get("V5_BAUD", "115200"))  # CDC 虚拟口，波特率仅占位（USB 全速跑）
-# 传输链路固定为“三探测”：串口 + WiFi(UDP) + WS 同时探测，谁先完成 Ping/Pong
-# 握手就用谁（纯先到先得）。两端都在线时结果可预测地偏向串口（串口探测快得多），
-# 刻意接受；选中者失联则回到三探测，其余链路可接管，不需要重启后端。
-# 没有 mode 开关：真车与调试假设备走同一套选路，区别只在于有没有进程去连 WS 端口。
-# 单 client 约束不变：任意时刻只有【选中者】的字节喂给 active_proto，其状态是单份。
-# UDP / WS 的监听地址在 config.json（udp_bind_* / ws_bind_*），与串口名同一处。
-
-# bridge 是模块级顶层实例：持有 protos 字典，单设备阶段只有一台。
-# 所有路由经 bridge.active_proto 取当前设备的协议会话。
-
-bridge = TransportBridge(port=CONFIG.serial_port or None, baud=V5_BAUD)
+# 三条链路（串口 / UDP / WS）并行发现，各自登记成独立设备，没有选中者。
+# 前端 /ws?device= 与 HTTP ?device= 都显式指定目标；监听地址与串口参数都在 config.json。
+# bridge 是模块级单例：持有 protos 注册表与各链路会话，路由经它按 device 取 Proto。
+bridge = TransportBridge(port=CONFIG.serial_port or None, baud=CONFIG.serial_baud)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """启动时注入事件循环并拉起常驻发现器，关闭时收尾。"""
     # 链路线程用 run_coroutine_threadsafe 把 WS 发送投回事件循环；须在 connect 前注入。
-    bridge.set_loop(asyncio_get_loop())
+    bridge.set_loop(asyncio.get_running_loop())
     transport_label = "serial + udp@%s:%d + ws@%s:%d" % (
         CONFIG.udp_bind_host, CONFIG.udp_bind_port,
         CONFIG.ws_bind_host, CONFIG.ws_bind_port,
@@ -71,13 +62,6 @@ async def lifespan(app: FastAPI):
         bridge.disconnect()
 
 
-def asyncio_get_loop():
-    """取当前正在运行的事件循环（只能在 async 上下文里调，所以放在 lifespan 内）。"""
-    import asyncio
-
-    return asyncio.get_running_loop()
-
-
 app = FastAPI(title="VEX Backend", version="0.2.0", lifespan=lifespan)
 # CORS 全开：前端可能跑在 vite dev server（不同端口）上，
 # 本项目只监听 127.0.0.1 且是本机调试工具，不做更细的限制
@@ -89,49 +73,37 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ---------- 脚本写路径互斥 ----------
-# 一次只允许一个脚本写。受保护的是"会改变车的行为或改写权本身"的接口；
-# 读取类（status/column/value/print/calc）不拦——看一眼数据不会打架。
-# 前端只经 WS 收发协议帧、HTTP 只做读取与设备清单，脚本写权不受影响。
-_GUARDED_WRITE_PATHS = frozenset({
-    "/api/sub",                # 改订阅意图 + 登记记录
-    "/api/sub/clear_script",
-    "/api/cmd",                # 下发动作命令
-    "/api/key",                # 下发虚拟按键事件（和动作命令一样会改变设备行为）
-    "/api/tunable",            # 写调参项
-    "/api/log/start",          # 开/收段（缓冲属于持有者）
-    "/api/log/end",
-    "/api/abort/clear",        # ← 原来的洞：谁都能解别人的停车
-})
+def _proto_or_404(device: str | None) -> Proto:
+    """HTTP 取目标设备的统一入口：缺 ?device= → 400，未知设备 → 404。"""
+    if not device:
+        raise HTTPException(400, "缺少 ?device=")
+    try:
+        return bridge.proto_for(device)
+    except KeyError:
+        raise HTTPException(404, f"未知设备 {device}")
 
 
-@app.middleware("http")
-async def script_exclusive(request: Request, call_next):
-    """写路径准入：X-Script-Token 必须是当前写权持有者，否则 409。
+def require_write(request: Request, device: str | None = Query(None)) -> Proto:
+    """写路径准入依赖：X-Script-Session 必须是目标设备的有效写权会话。
 
-    为什么用中间件而不是逐个路由加依赖：受保护的面要能一眼看全（就是上面那个集合），
-    而且不用给七个路由签名都塞一个参数。
+    保护范围由路由自己声明（Depends 挂在签名上），不靠外部路径清单；
+    判断逻辑在 Proto.API，这里只做 HTTP 异常转换。
     """
-    if request.url.path in _GUARDED_WRITE_PATHS:
-        try:
-            bridge.active_proto.require_script(request.headers.get("x-script-token"))
-        except PermissionError as e:
-            logger.warning("写路径被拒 %s: %s", request.url.path, e)
-            return JSONResponse(status_code=409, content={"detail": str(e)})
-    return await call_next(request)
+    proto = _proto_or_404(device)
+    try:
+        proto.api.require(request.headers.get("x-script-session"))
+    except PermissionError as e:
+        raise HTTPException(409, str(e))
+    return proto
 
 
 # ---------- WebSocket（Vue3 上位机）----------
-
-
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket) -> None:
     """WS 端点：按设备 id 绑定该设备的 Proto；id 只能来自 /api/status。"""
     await bridge.proto_for(ws.query_params["device"]).attach_frontend(ws)
 
 # ---------- 设备管理 ----------
-
-
 @app.delete("/api/devices/{proto_id}")
 def api_delete_device(proto_id: str):
     """手动删除一台残留的死设备（含缓存与链路会话）；不存在返回 404。"""
@@ -144,7 +116,7 @@ def api_delete_device(proto_id: str):
 class SubBody(BaseModel):
     """/api/sub 请求体：订阅/退订一个监控项（push 档位 / log 登记可叠加）。"""
     # index_or_name 用 Any：HTTP 传进来的可能是 5 / "5" / "左0转速" 三种形态，
-    # 具体分发在 bridge.active_proto.resolve_monitor 里用 isinstance 做
+    # 具体分发在 service.resolve_monitor 里用 isinstance 做
     index_or_name: Any
     kind: str = "both"         # push | log | both
     on: bool = True            # False = 退订 / 取消登记
@@ -182,8 +154,9 @@ class KeyBody(BaseModel):
 
 
 class ScriptClaimBody(BaseModel):
-    """/api/script/claim 与 /api/script/release 请求体：认领/归还脚本写权。"""
-    token: str            # 脚本进程唯一标识（BackendLink 自动生成 uuid）
+    """/api/script/claim 与 /api/script/release 请求体：认领/归还写权会话。"""
+    expected_s: float = 180.0   # 预期运行时长；到期 ×1.2 自动退权（领权时刻起算）
+    session: str | None = None  # release 时带服务端发的 uuid
 
 
 class PrintLogBody(BaseModel):
@@ -194,28 +167,36 @@ class PrintLogBody(BaseModel):
     names：只导出这几项（中文名或 index，可混）；None=全部已登记项。
           记录缓冲 end_log 后仍在（下次 start_log 才清），可换组合反复导出。
     csv/meta/plot：默认只出 csv；meta 是 csv 的语义快照，必须跟 csv 一起。
+    if_clear：导出成功后清空记录缓冲；默认 False，确认不再取用才置 True。
     """
     path: str | None = None
     names: list[Any] | None = None
     csv: bool = True
     meta: bool = False
     plot: bool = False
+    if_clear: bool = False
 
 
-def _device_body(proto_id: str, p: Proto) -> dict:
-    """设备列表项：身份 + 链路状态。"""
-    return {
-        "id": proto_id,
-        "name": p.device_name,
-        "status": p.status.name,
-        "connected": bridge.connected_of(proto_id),
-        "transport": bridge.link_of(proto_id),
-        "peer": bridge.peer_of(proto_id),
-    }
+@app.get("/api/status")
+def api_status():
+    """所有设备及其链路状态：前端设备列表与健康检查的唯一入口。"""
+    return {"devices": [
+        {
+            "id": pid,
+            "name": p.device_name,
+            "status": p.status.name,
+            "connected": bridge.connected_of(pid),
+            "transport": bridge.link_of(pid),
+            "peer": bridge.peer_of(pid),
+        }
+        for pid, p in bridge.protos.items()
+    ]}
 
 
-def _status_body(p: Proto) -> dict:
+@app.get("/api/status/{proto_id}")
+def api_status_device(proto_id: str):
     """单设备运行态：链路连接 + 脚本控制信号。"""
+    p = _proto_or_404(proto_id)
     return {
         "status": p.status.name,
         "connected": p.link_ready(),
@@ -225,14 +206,16 @@ def _status_body(p: Proto) -> dict:
     }
 
 
-def _columns_body(p: Proto) -> dict:
-    """四张目录表的完整性：{命令字: [complete, "received/expected"]} + 计数。"""
+@app.get("/api/status/{proto_id}/columns")
+def api_status_device_columns(proto_id: str):
+    """单设备四张目录表的完整性。"""
+    p = _proto_or_404(proto_id)
     column = {}
-    for cmd in sorted(p.cmd_table.by_type[CmdType.Column]):
-        table = p.cmd_table[cmd].item.table
-        expected = p.cmd_table[cmd].item.expected_count
+    for cmd in p.cmd_table.by_type[CmdType.Column]:
+        table = p.cmd_table[cmd].table
+        expected = p.cmd_table[cmd].expected_count
         if cmd == CmdGet.RequestMonitor:
-            received = sum(1 for c in table.values() if c.item is not None)
+            received = sum(1 for c in table.values() if c.type is not None)
         elif cmd == CmdGet.RequestCommand:
             received = len(p.cmd_table.by_type[CmdType.Action])
         else:
@@ -247,79 +230,38 @@ def _columns_body(p: Proto) -> dict:
     )
     return {
         "column": column,
-        "monitor_count": sum(1 for c in p.cmd_table[CmdGet.RequestMonitor].item.table.values() if c.item),
-        "tunable_count": len(p.cmd_table[CmdGet.RequestTunable].item.table),
+        "monitor_count": sum(1 for c in p.cmd_table[CmdGet.RequestMonitor].table.values() if c.type is not None),
+        "tunable_count": len(p.cmd_table[CmdGet.RequestTunable].table),
         "cmd_count": len(p.cmd_table.by_type[CmdType.Action]),
         "stop_cmd": stop_cmd,
     }
 
 
-def _log_body(p: Proto) -> dict:
-    """记录器状态：登记项、开关、样本数、丢弃数。"""
-    with p.log.lock:
-        samples, dropped = p.log.samples(), p.log.dropped
-    return {
-        "log_reg": sorted(p.log.reg),
-        "logging": p.log.logging,
-        "log_samples": samples,
-        "log_dropped": dropped,
-    }
-
-
-@app.get("/api/status")
-def api_status():
-    """所有设备及其链路状态：前端设备列表与健康检查的唯一入口。"""
-    return {"devices": [_device_body(pid, p) for pid, p in bridge.protos.items()]}
-
-
-@app.get("/api/status/active")
-def api_status_active():
-    """当前脚本设备（active_proto）的运行态：脚本的 connected / abort 看这里。"""
-    return _status_body(bridge.active_proto)
-
-
-@app.get("/api/status/active/columns")
-def api_status_active_columns():
-    """当前脚本设备的四张目录表完整性。"""
-    return _columns_body(bridge.active_proto)
-
-
-def _proto_or_404(proto_id: str):
-    try:
-        return bridge.proto_for(proto_id)
-    except KeyError:
-        raise HTTPException(404, f"未知设备 {proto_id}")
-
-
-@app.get("/api/status/{proto_id}")
-def api_status_device(proto_id: str):
-    """单设备运行态：链路连接 + 脚本控制信号。"""
-    return _status_body(_proto_or_404(proto_id))
-
-
-@app.get("/api/status/{proto_id}/columns")
-def api_status_device_columns(proto_id: str):
-    """单设备四张目录表的完整性。"""
-    return _columns_body(_proto_or_404(proto_id))
-
-
 @app.get("/api/status/{proto_id}/log")
 def api_status_device_log(proto_id: str):
     """单设备记录器状态：登记项、开关、样本数、丢弃数。"""
-    return _log_body(_proto_or_404(proto_id))
+    p = _proto_or_404(proto_id)
+    with p.api.log.lock:
+        total = CONFIG.log_pages * CONFIG.log_page_size
+        return {
+            "log_registered": sorted(p.api.log.registered),
+            "recording": p.api.log.recording,
+            "log_frames": min(p.api.log.item_count, total),
+            "log_dropped": max(0, p.api.log.item_count - total),
+        }
 
 
 @app.post("/api/columns/refresh")
-def api_columns_refresh():
+def api_columns_refresh(device: str | None = Query(None)):
     """清空目录缓存并重新向 V5 拉四张表（表结构变更或怀疑缓存过期时用）。"""
-    bridge.active_proto.refresh_tables()
+    _proto_or_404(device).refresh_tables()
     return {}
 
 
 @app.post("/api/sub/clear_script")
-def api_clear_script_subs():
+def api_clear_script_subs(p: Proto = Depends(require_write)):
     """脚本结束时调用：去掉 script 侧订阅意图，不影响各 前端 客户端。"""
-    bridge.active_proto.clear_script_intents()
+    p.clear_script_intents()
     return {}
 
 
@@ -330,40 +272,49 @@ def api_ports():
 
 
 @app.get("/api/column")
-def api_column(table_kind: str = Query("monitor", alias="type")):
+def api_column(device: str | None = Query(None), table_kind: str = Query("monitor", alias="type")):
     """拉一张整表。
 
     table_kind: monitor(实参表) | tunable(调参表) | cmd(命令表) | key(按键表)，默认 monitor
     返回: 列表，位置 i 对应 index=base+i（cmd 的 base=0x80）；缺项放 null；未知 type → 400
     """
     try:
-        rows = bridge.active_proto.get_column(table_kind)
+        rows = service.get_column(_proto_or_404(device), table_kind)
     except ValueError as e:
         raise HTTPException(400, str(e))
-    if table_kind.lower() in ("cmd", "command", "commands"):
-        # cmd 列就地压成 HTTP 目录项：name + 原始 tag + 参数字段表；Data 本体不出 Proto
+    if table_kind.lower() in ("monitor", "mon"):
+        # MonItem 带订阅意图，只暴露协议字段；目录没到的项按空位返回
         return [
-            None if r is None else {"name": r.name, "tag": r.item.tag, "fields": r.item.fields}
+            None if r is None or r.type is None else
+            {"type": r.type, "tag": r.tag, "name": r.name, "unit": r.unit, "value": r.value}
+            for r in rows
+        ]
+    if table_kind.lower() in ("key", "keys"):
+        return [None if r is None else r.name for r in rows]
+    if table_kind.lower() in ("cmd", "command", "commands"):
+        # cmd 列就地压成 HTTP 目录项：name + 原始 tag + 参数字段表；CmdItem 本体不出 Proto
+        return [
+            None if r is None else {"name": r.name, "tag": r.tag, "fields": r.fields}
             for r in rows
         ]
     return rows
 
 
 @app.post("/api/sub")
-def api_sub(body: SubBody):
+def api_sub(body: SubBody, p: Proto = Depends(require_write)):
     """订阅/退订一个监控项。
 
     body: SubBody（index_or_name + kind=push/log/both + on + fast）
     返回: {index, name, push, log}；index_or_name 不存在 → 404
     """
     try:
-        return bridge.active_proto.sub(body.index_or_name, body.kind, on=body.on, fast=body.fast)
+        return service.sub(p, body.index_or_name, body.kind, on=body.on, fast=body.fast)
     except KeyError as e:
         raise HTTPException(404, str(e))
 
 
 @app.post("/api/chart/suggest")
-def api_chart_suggest(body: ChartSuggestBody) -> dict:
+def api_chart_suggest(body: ChartSuggestBody, device: str | None = Query(None)) -> dict:
     """脚本推荐一套曲线配置：广播给所有上位机，桌面端左下角弹条（5s 内可应用/忽略）。
 
     body: ChartSuggestBody（groups + note + source）
@@ -374,7 +325,7 @@ def api_chart_suggest(body: ChartSuggestBody) -> dict:
     写权）也该能推。防骚扰靠 source 显示在建议条上，能溯源是谁弹的。
     """
     try:
-        return bridge.active_proto.suggest_chart(body.groups, note=body.note, source=body.source)
+        return service.suggest_chart(_proto_or_404(device), body.groups, note=body.note, source=body.source)
     except KeyError as e:
         raise HTTPException(404, str(e))
     except ValueError as e:
@@ -382,56 +333,52 @@ def api_chart_suggest(body: ChartSuggestBody) -> dict:
 
 
 @app.post("/api/stop")
-def api_stop():
+def api_stop(device: str | None = Query(None)):
     """紧急停车：清脚本队列 + 置 abort + 最高优先级发停车帧，入队即返回。
 
     断线时动作帧在入队处就被丢弃，本次只置本地 abort；断线后固件自己会停机，
     队列里的旧帧一律不重发。
     """
-    return bridge.active_proto.emergency_stop()
+    return service.emergency_stop(_proto_or_404(device))
 
 
 @app.post("/api/abort/clear")
-def api_abort_clear():
+def api_abort_clear(p: Proto = Depends(require_write)):
     """清掉中止旗标：停车后要再跑脚本前必须调，否则 cmd() 直接报 409。"""
-    bridge.active_proto.clear_abort()
+    service.clear_abort(p)
     return {}
 
 
 @app.post("/api/script/claim")
-def api_script_claim(body: ScriptClaimBody):
-    """领脚本写权：一次只有一个脚本握得住，第二个在 connect 阶段就被挡回去。
+def api_script_claim(body: ScriptClaimBody, device: str | None = Query(None)) -> dict:
+    """领写权：服务端发会话 uuid，预期时长到期 ×1.2 自动退权。
 
-    abort 闩锁是全局的、没有所有者，两个脚本同时在跑时晚来的那个会把早来脚本
-    刚吃到的停车解掉（后者以为自己被停了，实际又开始发命令）。所以与其修 clear_abort，
-    不如先把第二个脚本挡在门外——这里就是那道门。
-
-    写权归先占者，直到它自己 release，或被停车中止时释放。
-    返回: {}；被别人占着 → 409
+    第二个脚本在 connect 阶段就被挡回去（不会跑一半才发现命令发不出去）。
+    返回: {"session": uuid}；被别人占着 → 409
     """
     try:
-        bridge.active_proto.claim_script(body.token)
+        session = _proto_or_404(device).api.claim(body.expected_s)
     except RuntimeError as e:
         raise HTTPException(409, str(e))
-    return {}
+    return {"session": session}
 
 
 @app.post("/api/script/release")
-def api_script_release(body: ScriptClaimBody):
-    """还写权（脚本收尾时调）。不是自己的就静默无事——这里不需要用报错提醒谁。"""
-    bridge.active_proto.release_script(body.token)
+def api_script_release(body: ScriptClaimBody, device: str | None = Query(None)):
+    """还写权（脚本收尾时调）。不是自己的会话就静默无事。"""
+    _proto_or_404(device).api.release(body.session)
     return {}
 
 
 @app.post("/api/cmd")
-def api_cmd(body: CmdBody):
+def api_cmd(body: CmdBody, p: Proto = Depends(require_write)):
     """下发动作命令（脚本主力写接口）。
 
     body: CmdBody（index_or_name + args，参数个数须与命令目录一致）
     返回: {}；名字不存在 → 404；abort 中 → 409；参数个数/范围不符 → 400
     """
     try:
-        bridge.active_proto.cmd(body.index_or_name, *body.args)
+        service.cmd(p, body.index_or_name, *body.args)
         return {}
     except KeyError as e:
         raise HTTPException(404, str(e))
@@ -444,7 +391,7 @@ def api_cmd(body: CmdBody):
 
 
 @app.post("/api/key")
-def api_key(body: KeyBody):
+def api_key(body: KeyBody, p: Proto = Depends(require_write)):
     """虚拟按键：给按键目录里的一项发一条下行 0x05 事件。
 
     body: KeyBody（index_or_name + state=1按下/0抬起）
@@ -453,7 +400,7 @@ def api_key(body: KeyBody):
           与 cmd 同等待遇登记回执，固件不回 Response 时按 0.1s 超时原帧重发。
     """
     try:
-        bridge.active_proto.key_event(body.index_or_name, body.state)
+        service.key_event(p, body.index_or_name, body.state)
         return {}
     except KeyError as e:
         raise HTTPException(404, str(e))
@@ -464,14 +411,14 @@ def api_key(body: KeyBody):
 
 
 @app.post("/api/tunable")
-def api_tunable(body: TunableBody):
+def api_tunable(body: TunableBody, p: Proto = Depends(require_write)):
     """写一个调参项的值。
 
     body: TunableBody（index_or_name + value）
     返回: {}；名字不存在 → 404；值类型不符 → 400；abort 中 → 409
     """
     try:
-        bridge.active_proto.set_tunable_value(body.index_or_name, body.value)
+        service.set_tunable_value(p, body.index_or_name, body.value)
         return {}
     except KeyError as e:
         raise HTTPException(404, str(e))
@@ -482,32 +429,41 @@ def api_tunable(body: TunableBody):
 
 
 @app.post("/api/log/start")
-def api_log_start():
+def api_log_start(p: Proto = Depends(require_write)):
     """开始一段记录：清上一段缓冲并以此刻为本段零点。
 
     返回: {}；一个已登记项都没有 → 400
     """
     try:
-        bridge.active_proto.start_log()
+        p.api.log.start()
     except ValueError as e:
         raise HTTPException(400, str(e))
     return {}
 
 
 @app.post("/api/log/end")
-def api_log_end():
-    """结束记录：停止收样本并返回本段样本总数与丢弃数。"""
-    return bridge.active_proto.end_log()
+def api_log_end(p: Proto = Depends(require_write)):
+    """结束记录：停止收样本。落盘帧数与丢弃数走 /api/log 状态查询。"""
+    p.api.log.end()
 
 
 @app.post("/api/log/print")
-def api_log_print(body: PrintLogBody = PrintLogBody()):
+def api_log_print(request: Request, body: PrintLogBody = PrintLogBody(),
+                  device: str | None = Query(None)):
     """把本段记录导出到后端机器（产物由 csv/meta/plot 三个开关组合）。
 
     body: PrintLogBody（path + names + 三个开关）
     返回: {path, files, samples, dropped, columns, missing}
+    纯导出是读操作；只有 if_clear=True 会清缓冲，那一刻才要求写权。
     """
-    return bridge.active_proto.print_log(body.path, body.names, body.csv, body.meta, body.plot)
+    p = _proto_or_404(device)
+    if body.if_clear:
+        try:
+            p.api.require(request.headers.get("x-script-session"))
+        except PermissionError as e:
+            raise HTTPException(409, str(e))
+    return service.print_log(
+        p, body.path, body.names, body.csv, body.meta, body.plot, body.if_clear)
 
 
 class CalcBody(BaseModel):
@@ -521,13 +477,13 @@ class CalcBody(BaseModel):
 
 
 @app.post("/api/log/calc")
-def api_log_calc(body: CalcBody) -> dict:
+def api_log_calc(body: CalcBody, device: str | None = Query(None)) -> dict:
     """对本段记录做表达式计算并聚合成标量，如 "左0电流 - 左1电流" + agg="mean"。
 
     agg 只支持 mean/sum；要逐点序列或更复杂的统计，用 /api/log/print 导 csv 回读。
     """
     try:
-        return bridge.active_proto.calc(body.expr, body.agg)
+        return service.calc(_proto_or_404(device), body.expr, body.agg)
     except KeyError as e:
         raise HTTPException(404, str(e))
     except ValueError as e:
@@ -536,6 +492,7 @@ def api_log_calc(body: CalcBody) -> dict:
 
 @app.get("/api/value")
 def api_value(
+    device: str | None = Query(None),
     index_or_name: list[Any] = Query(default=[]),
     missing_ok: bool = False,
 ):
@@ -546,13 +503,13 @@ def api_value(
     if not index_or_name:
         raise HTTPException(400, "用法：/api/value?index_or_name=x&index_or_name=y")
     try:
-        return bridge.active_proto.read_items(index_or_name, missing_ok=missing_ok)
+        return service.read_items(_proto_or_404(device), index_or_name, missing_ok=missing_ok)
     except KeyError as e:
         raise HTTPException(404, str(e))
 
 
 @app.get("/api/values")
-def api_values():
+def api_values(device: str | None = Query(None)):
     """当前监控值快照（未订阅的项停推后保持最后收到的值）。
 
     ⚠️ 这里给的是"缓存里的最新值"，不保证新鲜——已经停推的项会一直留着旧值。
@@ -560,16 +517,13 @@ def api_values():
     """
     out = []
     # list() 快照：本路由在线程池里跑，rx 线程 100Hz 整体替换目录项的 value（R1）
-    for idx, c in list(bridge.active_proto.cmd_table[CmdGet.RequestMonitor].item.table.items()):
-        if c.item is None:
+    for idx, c in list(_proto_or_404(device).cmd_table[CmdGet.RequestMonitor].table.items()):
+        if c.type is None:
             continue           # 目录还没到，没名字/单位可报
-        s = c.item.value
-        if s is None:          # 有目录项但还没收到过值
-            continue
         out.append({
             "index": idx,
-            "name": c.item.name,
-            "value": s.value,
-            "unit": c.item.unit,
+            "name": c.name,
+            "value": c.value,
+            "unit": c.unit,
         })
     return out

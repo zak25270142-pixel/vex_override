@@ -49,6 +49,7 @@ SETTLE_S = 0.6
 def main():
     ap = argparse.ArgumentParser(description="定位轮半径 wheel_r 实测复核")
     ap.add_argument("--base", default="http://127.0.0.1:8000", help="后端地址")
+    ap.add_argument("--device", required=True, help="设备 id（见 /api/status）")
     ap.add_argument("-s", "--speed", type=float, default=15.0,
                     help="双侧目标速度 pct（默认 15；慢一点好量）")
     ap.add_argument("-t", "--time", type=float, default=2.0, help="走多久 s")
@@ -62,7 +63,7 @@ def main():
         raise ValueError("-t 必须 > 0")
 
     want = POS_NAMES + [NAME_YAW] + SPEED_NAMES
-    with BackendLink(args.base) as bl:
+    with BackendLink(args.base, args.device) as bl:
         out_dir = bl.out_path("cal_wheel_r_%s" % args.tag)   # 行驶段原始波形
         os.makedirs(out_dir, exist_ok=True)
         missing = [n for n in want if n not in bl.monitor_table]

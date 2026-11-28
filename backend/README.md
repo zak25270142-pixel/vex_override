@@ -66,7 +66,7 @@ JSON 没有注释语法，每个字段“为什么是这个数”的推理写在
 | `table_resend_rounds` | 3 | 目录缺项“对照→补发”最多几轮 | 正常报错 | — |
 | `max_groups` | 4 | 脚本建议曲线最多几组 | 脚本侧被拒 | 前端 `CHANNELS` 4 路，组数=通道数 |
 | `max_items` | 4 | 每组最多几条建议曲线 | 脚本侧被拒 | 前端 4 通道 × 5 槽，每组留 1 槽空余 |
-| `max_frames` | 5000 | 一次记录最多存多少拍（100Hz 下 50s） | 记录被截断 | 100Hz × 50s；宽表 50 列约 2MB |
+| `log_pages` / `log_page_size` | 20 / 500 | 记录池个数 / 每池行数；总容量 = 两者相乘（现值 1 万拍，100Hz 下 100s） | 池用尽后丢新帧 | 按需建池，短段只占用到的池；宽表 50 列一池约 200KB |
 | `same_tick_ms` | 2.0 | 相差多少毫秒内算同一拍 | 拍被拆散或错并 | 固件 10ms 一拍，同帧共一个时间戳 |
 | `pytest_dir` | pytest | 标定数据默认落盘目录（相对 backend/） | 数据落错目录 | — |
 | `min_gap_ms` | 2 | UDP 数据报最小发送间隔（ms） | 丢包变多（不报错） | 实测 448B 单包 2/3/5ms 丢 1.25%/2.75%/1.50% |
@@ -79,6 +79,7 @@ JSON 没有注释语法，每个字段“为什么是这个数”的推理写在
 | `ws_bind_host` | 0.0.0.0 | WS 设备链路监听地址 | 调试假设备连不上 | 不是前端页面用的 8000 |
 | `ws_bind_port` | 8889 | WS 设备链路监听端口 | 调试假设备连不上 | 避开后端 8000 与 UDP 8888 |
 | `serial_port` | "" | 指定串口名（空串=自动探测） | 连不上 | COM5 / `/dev/ttyACM0`；优先级最高 |
+| `serial_baud` | 115200 | 串口波特率 | 连不上（普通串口） | V5 CDC 虚拟口忽略此值；接普通设备按实际改 |
 | `serial_match_vids` | ["0x2888"] | 认可的 USB VID（十六进制字符串） | 目标口被漏掉 | 设备管理器里的 VID；普通串口换成芯片 VID |
 | `serial_match_desc` | vex, user | 认可的描述子串（**仅 vid 为空时生效**） | 目标口被漏掉 | pyserial `description` |
 | `serial_round_gap_s` | 0.0 | 一轮探测完到下一轮的等待（秒） | 探测变慢 / 占用变多 | 通用上位机调大（如 5），少占别人的口 |
@@ -106,21 +107,22 @@ JSON 没有注释语法，每个字段“为什么是这个数”的推理写在
 `udp_pong_timeout_s`、`serial_round_gap_s`、`serial_open_settle_s`。调这些值时先改一点、
 看日志里的丢包 / 掉线记录。识别三字段改错也不报错，只会表现为「找不到设备」或「开了不该开的口」。
 
-**留在代码里、不进 JSON 的两类**：
+**留在代码里、不进 JSON 的一类**：
 
-1. 协议语义契约：`CmdPost` / `CmdGet` 命令字、`MONITOR_TAG_*` / `CMD_TAG_*` /
-   `RESP_*` 位域、`ValueType`、`Proto.Registry`（下行命令登记表）/ `cmd_post_name_dict`。改这些不是换个数，是换一套解析
-   逻辑——后端/前端的分支是硬编码的（`if cmd == CmdPost.MonitorValue`），放进 JSON
-   只会造成“改个数字就能适配”的错觉。真要换协议就得三端一起改源码。
-2. 启动开关：`V5_BAUD` / `V5_AUTO_CONNECT`（环境变量，启动时读一次）。
-   UDP / WS 监听地址已放进 `config.json`（`udp_bind_*` / `ws_bind_*`），与串口名同一处。
+协议语义契约：`CmdPost` / `CmdGet` 命令字、`MONITOR_TAG_*` / `CMD_TAG_*` /
+`RESP_*` 位域、`ValueType`、`Proto.Registry`（下行命令登记表）/ `cmd_post_name_dict`。改这些不是换个数，是换一套解析
+逻辑——后端/前端的分支是硬编码的（`if cmd == CmdPost.MonitorValue`），放进 JSON
+只会造成“改个数字就能适配”的错觉。真要换协议就得三端一起改源码。
+
+启动参数全在 `config.json`，不用环境变量：`udp_bind_*` / `ws_bind_*` / `serial_port` /
+`serial_baud` 与识别依据同一处。
 
 长度 / 容量 / 标识类的协议参数（`frame_head` / `max_payload` / `discovery_*` /
 `req_list_max` / `cmd_action_*` / `fw_lag_*`）**不在**上面两类里：改数值即可适配、
 解析逻辑不变，所以放 config.json。前端的帧长上限走设置页（本地持久化），
 判据是“前端 ≥ 后端 `max_payload`”，不要求两边相等。
-串口识别与会话参数（`serial_port` / `serial_match_vids` / `serial_match_desc` /
-`serial_round_gap_s` / `serial_open_settle_s`）同属此类：换下位机只改数值，解析逻辑不变。
+串口识别与会话参数（`serial_port` / `serial_baud` / `serial_match_vids` /
+`serial_match_desc` / `serial_round_gap_s` / `serial_open_settle_s`）同属此类：换下位机只改数值，解析逻辑不变。
 
 配置文件缺失、某段或某字段缺失、JSON 写坏时，启动直接抛原始异常（`FileNotFoundError` /
 `KeyError` / `TypeError` / `JSONDecodeError`），不设默认值回退、不做范围检查。

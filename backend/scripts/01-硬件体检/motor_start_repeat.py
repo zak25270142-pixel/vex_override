@@ -47,6 +47,7 @@ def sustained(stats):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default="http://127.0.0.1:8000")
+    ap.add_argument("--device", required=True, help="设备 id（见 /api/status）")
     ap.add_argument("--motors", default="L0,L1,L2,R0,R1,R2")
     ap.add_argument("--trials", type=int, default=6)
     ap.add_argument("--step", type=float, default=0.02)
@@ -63,7 +64,7 @@ def main():
     rows = []  # 每次试验一行，最后写 CSV
 
     # with 退出时 __exit__ 自动收车收尾（刹车 / 停记录 / 退订 / 断连接）
-    with BackendLink(args.base) as bl:
+    with BackendLink(args.base, args.device) as bl:
         out_dir = bl.out_path("motor_start_repeat_%s" % args.tag)   # 每档一段原始 CSV
         os.makedirs(out_dir, exist_ok=True)
         print("监控表共 %d 项" % len(bl.monitor_table))

@@ -164,8 +164,8 @@ def mon_entry(index: int, name: str, value: float = 0.0) -> MonitorItem:
 
 def drain_tx(proto: Proto) -> list[bytes]:
     out = []
-    while proto._tx_q:
-        out.append(proto._tx_q.popleft())
+    while proto._tx_queue:
+        out.append(proto._tx_queue.popleft())
     return out
 
 
@@ -217,7 +217,7 @@ def main() -> None:
     # run_coroutine_threadsafe 排进 loop，得让 loop 跑一拍
     proto._loop.run_until_complete(asyncio.sleep(0.01))
     assert ws.sent_bytes and ws.sent_bytes[0] == build_frame(CmdGet.Ping), "Ping 应回 Pong"
-    assert not proto._tx_q, "Ping 不应转发下位机"
+    assert not proto._tx_queue, "Ping 不应转发下位机"
     print("[ok] Ping 拦截回 Pong")
 
     # --- 2. 目录回放：前端 请求监控目录，应只收到入库的两帧 ---
@@ -226,7 +226,7 @@ def main() -> None:
     proto._loop.run_until_complete(asyncio.sleep(0.01))
     got = ws.sent_bytes
     assert got == [f0, f1], f"目录回放帧不一致: {[g.hex() for g in got]}"
-    assert not proto._tx_q, "回放命中时不应转发下位机"
+    assert not proto._tx_queue, "回放命中时不应转发下位机"
     print("[ok] 目录回放（完整原帧，按 index 排序）")
 
     # --- 2.1 同 index 再来一帧应覆盖不叠加，回放用新帧 ---
@@ -241,7 +241,7 @@ def main() -> None:
     print("[ok] 同 index 覆盖 + 按 index 排序回放")
 
     # --- 2.2 主动拉表先清该表，避免新旧 burst 混叠 ---
-    proto._request_table(proto.cmd_table[CmdGet.RequestMonitor].item.table, request_monitor())
+    proto._request_column(proto.cmd_table[CmdGet.RequestMonitor].item.table, request_monitor())
     assert not any(c.item for c in proto.cmd_table[CmdGet.RequestMonitor].item.table.values()), "主动拉表应清目录项（容器留意图）"
     assert drain_tx(proto) == [request_monitor()], "拉表请求应入队"
     # 重新灌回来，后续用例依赖
@@ -250,7 +250,7 @@ def main() -> None:
     print("[ok] 主动拉表清表")
 
     # --- 2.3 目录丢帧自愈：收到即回(表项数) → 传完通知触发对照 → 自动补发（不清表） ---
-    proto._request_table(proto.cmd_table[CmdGet.RequestMonitor].item.table, request_monitor())
+    proto._request_column(proto.cmd_table[CmdGet.RequestMonitor].item.table, request_monitor())
     assert drain_tx(proto) == [request_monitor()], "全量请求（len=0）应入队"
     f2 = make_monitor_table_frame(2, "z", "rad", 0.0)
     feed_table(proto, f0)
@@ -269,7 +269,7 @@ def main() -> None:
     print("[ok] 目录丢帧对照补发（双 Response → 缺项 → 部分补发 → 齐活）")
 
     # --- 2.3b 命令目录同样对照补发：cmd_table 按命令字(0x80+)寻键，补发帧按表下标 ---
-    proto._request_table(proto.cmd_table, request_command())
+    proto._request_column(proto.cmd_table, request_command())
     assert drain_tx(proto) == [request_command()]
     # 命令目录帧到达（[内容长度2B][命令字][tag][名长][名][参数量0]），按命令字入库
     name = "停车".encode()
@@ -283,7 +283,7 @@ def main() -> None:
     print("[ok] 命令目录对照补发（命令字寻键 / 表下标寻址的基准换算）")
 
     # --- 2.4 缺项超上限改全量重拉；外循环轮次有上限，不会滚雪球 ---
-    proto._request_table(proto.cmd_table[CmdGet.RequestMonitor].item.table, request_monitor())
+    proto._request_column(proto.cmd_table[CmdGet.RequestMonitor].item.table, request_monitor())
     drain_tx(proto)
     # 表项数按配置动态构造：已收项 + 上限 + 1 → 缺项恰好比补发上限多 1，
     # req_list_max 调大后本用例仍覆盖"超上限走全量重拉"这条分支。
@@ -306,16 +306,16 @@ def main() -> None:
     # 2.5 目录项断流：四类目录共享 100ms 时间戳，断流触发一次缺项补发
     h7 = TransportBridge(port="__none__").active_proto
     link_serial(h7)
-    h7._request_table(h7.cmd_table[CmdGet.RequestMonitor].item.table, request_monitor())
+    h7._request_column(h7.cmd_table[CmdGet.RequestMonitor].item.table, request_monitor())
     drain_tx(h7)
     h7.cmd_table[CmdGet.RequestMonitor].item.table[0] = mon_entry(0, "x")
     h7._table_expected_count[CmdGet.RequestMonitor] = 2
-    h7._last_column_item_at = time.monotonic() - 1
+    h7._last_column_recv_time = time.monotonic() - 1
     h7._sweep_column_stall()
     assert drain_tx(h7) == [request_monitor([1])], "断流 100ms 应补发缺失项"
     assert h7._table_resend_rounds[CmdGet.RequestMonitor] == 1
     # 任一目录项到达都应续命，不能让别的表误判断流
-    h7._last_column_item_at = time.monotonic() - 1
+    h7._last_column_recv_time = time.monotonic() - 1
     h7._on_frame(CmdPost.KeyColumn, bytes([0, 1, ord("a")]))
     h7._sweep_column_stall()
     assert drain_tx(h7) == [], "任一目录项到达都应续命"
@@ -452,7 +452,7 @@ def main() -> None:
     proto.cmd_table[CmdGet.RequestMonitor].item.table[1] = mon_entry(1, "y")
     proto.cmd_table[CmdGet.RequestMonitor].item.table[2] = mon_entry(2, "z")
     proto.cmd_table[CmdGet.RequestMonitor].item.table[2].item.value = MonitorSample(1.0, stamp_raw=500)  # z 推送过、但无历史序列
-    proto.log_reg.update({0, 1})
+    proto.log.registered.update({0, 1})
     proto._stamp_ms = 1000
     proto.start_log()
     proto._record(0, 10.0, 1000)
@@ -531,7 +531,7 @@ def main() -> None:
     # --- 4.11 有效点数 = 各项同拍交集，与谁是基准项无关 ---
     # 基准项取 sorted(seq)[0]（按项名）。让"样本少的项"当基准，点数仍应是交集大小 3。
     proto.cmd_table[CmdGet.RequestMonitor].item.table[4] = mon_entry(4, "a1")
-    proto.log_reg.update({0, 4})
+    proto.log.registered.update({0, 4})
     proto.start_log()
     for t in (0, 10, 20, 30, 40):          # x 5 点
         proto._record(0, float(t), 3000 + t)
@@ -574,30 +574,30 @@ def main() -> None:
     assert abs(proto.read_item("yaw")["lag_ms"] - 1000.0) < 50, "停推项应落后 1000ms（>300 即旧）"
 
     # 回绕：65530 → 6 实际只差 12ms（先断流跳到 65530，再连续回绕）
-    proto.latest_stamp_at -= 2.0
+    proto.latest_mon_at -= 2.0
     feed_monitor_value(proto, [(0, 1.3), (1, 2.3)], 65530)
     feed_monitor_value(proto, [(0, 1.4)], 6)
-    assert proto.latest_stamp_raw == 6, proto.latest_stamp_raw
+    assert proto.latest_mon_raw == 6, proto.latest_mon_raw
     assert abs(proto.read_item("yaw")["lag_ms"] - 12.0) < 50, proto.read_item("yaw")["lag_ms"]
 
     # 断流 >1s 后第一帧无条件采纳为前沿：mod 意义下"落后"也可能是掉线恢复的新流
-    proto.latest_stamp_at -= 2.0
+    proto.latest_mon_at -= 2.0
     feed_monitor_value(proto, [(0, 1.5)], 40000)
-    assert proto.latest_stamp_raw == 40000, proto.latest_stamp_raw
+    assert proto.latest_mon_raw == 40000, proto.latest_mon_raw
     assert abs(proto.read_item("x")["lag_ms"] - 0.0) < 50
     # 跳变后还没拿到新帧的项：mod 差巨大 → 正确判旧
     assert abs(proto.read_item("yaw")["lag_ms"] - 40006.0) < 50, proto.read_item("yaw")["lag_ms"]
     # 连续流中"落后"的帧只可能是重复帧：不推进前沿
     feed_monitor_value(proto, [(1, 2.9)], 39000)
-    assert proto.latest_stamp_raw == 40000, "重复帧不应推动前沿"
+    assert proto.latest_mon_raw == 40000, "重复帧不应推动前沿"
     assert abs(proto.read_item("yaw")["lag_ms"] - 1000.0) < 50, proto.read_item("yaw")["lag_ms"]
 
     # 外推：前沿冻结时 lag 随 PC 时间增长——链路冻结场景不再"看起来新鲜"
-    proto.latest_stamp_at -= 0.4   # 假装前沿是 400ms 前到达的（x 的戳就是前沿戳）
+    proto.latest_mon_at -= 0.4   # 假装前沿是 400ms 前到达的（x 的戳就是前沿戳）
     lag_frozen = proto.read_item("x")["lag_ms"]
     assert 300 < lag_frozen < 600, f"冻结 400ms 后 lag 应≈400ms（已超 300 判据），实际 {lag_frozen}"
     # 封顶：持续冻结 100s 后外推量封 60s，mod 65536 不绕圈（不会伪装成新鲜）
-    proto.latest_stamp_at -= 100.0
+    proto.latest_mon_at -= 100.0
     lag_capped = proto.read_item("x")["lag_ms"]
     assert 59000 < lag_capped < 65600, f"封顶后 lag 应≈60s 且不绕圈，实际 {lag_capped}"
     print("[ok] lag_ms 新鲜度判据（无推送史/同帧/停推/回绕/断流跳变/重复帧/冻结外推/封顶）")
@@ -647,7 +647,7 @@ def main() -> None:
 
     # 5.1 前端 发单项停车帧（含第二条 0x90）：只透传这一条，不升级 STOPALL
     with proto._tx_cv:
-        proto._tx_q.append(build_frame(0x82))  # 占位的旧帧，应原样留在队列
+        proto._tx_queue.append(build_frame(0x82))  # 占位的旧帧，应原样留在队列
     proto.from_frontend(build_frame(0x80), ws)  # type: ignore[arg-type]
     assert not proto.abort_event.is_set(), "单项停车不应置 abort"
     sent = drain_tx(proto)
@@ -668,7 +668,7 @@ def main() -> None:
 
     # 5.3 STOPALL（HTTP /api/stop → emergency_stop）：无脚本也全停全清 + 发所有 stop
     with proto._tx_cv:
-        proto._tx_q.append(build_frame(0x82))
+        proto._tx_queue.append(build_frame(0x82))
     proto.emergency_stop()
     assert proto.abort_event.is_set(), "STOPALL 应置 abort（无论有没有脚本）"
     sent = drain_tx(proto)
@@ -681,7 +681,7 @@ def main() -> None:
     proto.clear_abort()
     proto.require_script("S")
     with proto._tx_cv:
-        proto._tx_q.append(build_frame(0x82))
+        proto._tx_queue.append(build_frame(0x82))
     proto.emergency_stop()
     assert proto.abort_event.is_set(), "STOPALL 应先杀脚本（置 abort）"
     assert proto._lease_token is None, "STOPALL 应释放写权"
@@ -711,7 +711,7 @@ def main() -> None:
     entry = proto.cmd_table[CmdGet.Subscribe].pending[bytes([1, 0x80])]
     assert entry.expire_at > time.monotonic(), "固件 retry 应重置静默窗口"
     feed_response(proto, CmdGet.Subscribe, bytes([1, 0x80]), 0xC1)  # 拒绝·下标超表
-    assert not proto._tx_q, "明确拒绝不应重发"
+    assert not proto._tx_queue, "明确拒绝不应重发"
     assert not proto.cmd_table[CmdGet.Subscribe].pending
     print("[ok] 需补发立即重发 / 明确拒绝不重发")
 
@@ -736,7 +736,7 @@ def main() -> None:
     drain_tx(proto)
     link_serial(proto, on=False)
     proto._sweep_acks()
-    assert not proto._tx_q, "断链时不应重发"
+    assert not proto._tx_queue, "断链时不应重发"
     assert not proto.cmd_table[0x82].pending, "断链应清空待确认"
     link_serial(proto)
     proto.clear_abort()  # 模拟新连接/脚本重新连上后解锁
@@ -826,7 +826,7 @@ def main() -> None:
     assert drain_tx(proto) == [request_key_table()]
     feed_response(proto, CmdGet.RequestKeyColumn, b"", 0xC3)  # L=2 查无此命令
     assert not proto.cmd_table[CmdGet.RequestKeyColumn].pending, "UnknownCmd 应摘掉该命令字整组待确认"
-    assert not proto._tx_q, "UnknownCmd 不应重发"
+    assert not proto._tx_queue, "UnknownCmd 不应重发"
     assert drain_alerts() == [], "UnknownCmd 是已知版本差异，不该弹 giveup"
 
     proto._send_tracked(request_key_table())
@@ -843,7 +843,7 @@ def main() -> None:
     proto.cmd_table[CmdGet.RequestMonitor].pending[b"\x00"].expire_at = time.monotonic() - 1
     proto._sweep_acks()
     assert not proto.cmd_table[CmdGet.RequestMonitor].pending
-    assert not proto._tx_q, "放弃后不应再发"
+    assert not proto._tx_queue, "放弃后不应再发"
     alerts = drain_alerts()
     assert len(alerts) == 1, alerts
 
@@ -857,7 +857,7 @@ def main() -> None:
         feed_response(proto, 0x33, b"", 0xC3)  # 回显 0x33、status=命令字未注册
     finally:
         hub_logger.removeHandler(cap)
-    assert not proto._tx_q, "未跟踪命令字不应重发"
+    assert not proto._tx_queue, "未跟踪命令字不应重发"
     assert drain_alerts() == [], "UnknownCmd 不推 giveup"
     assert not cap.lines, f"普通拒绝不应落日志：{cap.lines}"
     print("[ok] 无待确认帧回执照常解析且不落日志")
@@ -940,7 +940,7 @@ def main() -> None:
     finally:
         hub_logger.removeHandler(cap)
     assert not proto.cmd_table[CmdGet.SetTunable].pending, "整组拒绝应清空该命令字全部待确认"
-    assert not proto._tx_q, "整组拒绝不重发"
+    assert not proto._tx_queue, "整组拒绝不重发"
     assert not cap.lines, f"UnknownCmd 不再落日志（前端能看到 Response）：{cap.lines}"
 
     # 6.12 L=2 的零参命令回执按 (cmd, 空 payload) 精确结算，不当查无此命令

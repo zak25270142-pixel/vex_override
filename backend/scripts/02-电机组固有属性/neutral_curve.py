@@ -587,6 +587,7 @@ def main():
         description="VEX 60:48 齿轮组零扭矩电压曲线测试（复用现有 0x84 协议）"
     )
     ap.add_argument("--base", default="http://127.0.0.1:8000", help="后端地址，默认本机 8000")
+    ap.add_argument("--device", required=True, help="设备 id（见 /api/status）")
     ap.add_argument(
         "--motors",
         default="L0,L1,L2,R0,R1,R2",
@@ -644,7 +645,7 @@ def main():
     summary_rows = []
 
     # with 退出时 __exit__ 自动收车收尾（刹车 / 停记录 / 退订 / 断连接）
-    with BackendLink(args.base) as link:
+    with BackendLink(args.base, args.device) as link:
         directory = link.monitor_table
         try:
             print("监控表共 %d 项" % len(directory))

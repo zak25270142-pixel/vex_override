@@ -304,6 +304,7 @@ def run_trial(bl, args, vmin, factor, idx, rows) -> dict:
 def main() -> None:
     ap = argparse.ArgumentParser(description="② 静/动摩擦垫标定：着地·等流 map 爬坡")
     ap.add_argument("--base", default="http://127.0.0.1:8000", help="后端地址")
+    ap.add_argument("--device", required=True, help="设备 id（见 /api/status）")
     ap.add_argument("--vmin", default="", help="① 的各台 volt_min，如 L0=0.51,L1=0.48（缺省全 0.5）")
     ap.add_argument("--factor", default="", help="① 的各台 volt_factor，如 L0=1,L1=0.93（缺省全 1.0）")
     ap.add_argument("--vm0", type=float, default=0.5,
@@ -342,7 +343,7 @@ def main() -> None:
 
     rows = []
     results = []
-    with BackendLink(args.base) as bl:
+    with BackendLink(args.base, args.device) as bl:
         args.out_dir = bl.out_path("cal_pads_%s" % args.tag)   # 每档一段原始 CSV
         os.makedirs(args.out_dir, exist_ok=True)
         missing = [n for n in WANT if n not in bl.monitor_table]

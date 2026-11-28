@@ -1262,16 +1262,18 @@ export function startDevicePolling(): void {
   devicePollTimer = window.setInterval(() => void pollDevices(), DEVICE_POLL_MS)
 }
 
-export function stopDevicePolling(): void {
+export async function stopDevicePolling(): Promise<void> {
   if (devicePollTimer) window.clearInterval(devicePollTimer)
   devicePollTimer = 0
   pollEnabled.value = false
   backendState.value = 'idle'
   devices.value = []
+  // 断开后端 = HTTP 轮询 + 设备 WS 一起断；只停轮询会让 /ws?device= 继续推帧。
+  if (connected.value) await disconnectDevice()
 }
 
-export function toggleDevicePolling(): void {
-  if (pollEnabled.value) stopDevicePolling()
+export async function toggleDevicePolling(): Promise<void> {
+  if (pollEnabled.value) await stopDevicePolling()
   else startDevicePolling()
 }
 
@@ -1345,7 +1347,7 @@ export async function pickPort(): Promise<void> {
 
 export async function toggleConnect(): Promise<void> {
   if (accessMode.value === 'backend') {
-    toggleDevicePolling()
+    await toggleDevicePolling()
     return
   }
   if (connected.value) {

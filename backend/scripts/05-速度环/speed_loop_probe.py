@@ -554,6 +554,7 @@ class Probe:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default="http://127.0.0.1:8000", help="后端地址")
+    ap.add_argument("--device", required=True, help="设备 id（见 /api/status）")
     ap.add_argument("--phase", choices=["open", "closed", "all"], default="all")
     ap.add_argument("--tag", default=time.strftime("%Y%m%d_%H%M"))
     ap.add_argument("--no-prompt", action="store_true", help="组间不暂停（默认暂停以便把车摆回去）")
@@ -584,7 +585,7 @@ def main():
     outdir = str(BackendLink.OUT_ROOT / "05-速度环" / args.tag)
     os.makedirs(outdir, exist_ok=True)
 
-    link = BackendLink(args.base)  # 构造即就绪：等连上/等目录/清 abort/拉目录
+    link = BackendLink(args.base, args.device)  # 构造即就绪：等连上/等目录/清 abort/拉目录
 
     wd = Watchdog(link)
     wd.fence_x = args.fence_x

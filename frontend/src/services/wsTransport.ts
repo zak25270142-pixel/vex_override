@@ -88,9 +88,11 @@ export function apiBaseOf(wsUrl: string): string {
   }
 }
 
-/** 调后端 HTTP POST（同 WS 的 host，路径以 / 开头）。STOP ALL 走这里置 abort + 全停 */
+/** 调后端 HTTP POST（同 WS 的 host，路径以 / 开头）。带 ?device= 指定目标设备。STOP ALL 走这里置 abort + 全停 */
 export async function postApi(path: string): Promise<void> {
-  await fetch(`${apiBaseOf(currentWsUrl())}${path}`, { method: 'POST' })
+  if (deviceTarget === null) throw new Error('请先在设备页选择一台设备')
+  const sep = path.includes('?') ? '&' : '?'
+  await fetch(`${apiBaseOf(currentWsUrl())}${path}${sep}device=${encodeURIComponent(deviceTarget)}`, { method: 'POST' })
 }
 
 /** /api/status/{id}/columns 的 column 键是目录请求命令字（JSON 里为字符串），值 [complete, "received/expected"] */

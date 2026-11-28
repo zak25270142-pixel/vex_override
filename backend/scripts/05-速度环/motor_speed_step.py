@@ -157,6 +157,7 @@ def run_both(
 def main() -> None:
     ap = argparse.ArgumentParser(description="速度环阶跃响应测试（0x85 闭环）")
     ap.add_argument("--base", default="http://127.0.0.1:8000", help="后端地址，默认本机 8000")
+    ap.add_argument("--device", required=True, help="设备 id（见 /api/status）")
     ap.add_argument(
         "--side",
         default="L",
@@ -179,7 +180,7 @@ def main() -> None:
         sys.exit(1)
 
     # with 退出时 __exit__ 自动收车收尾（刹车 / 停记录 / 退订 / 断连接）
-    with BackendLink(args.base) as bl:
+    with BackendLink(args.base, args.device) as bl:
         out_dir = bl.out_path("motor_speed_step_%s" % args.tag)   # 每段一个原始 CSV
         os.makedirs(out_dir, exist_ok=True)
         print("监控表共 %d 项" % len(bl.monitor_table))

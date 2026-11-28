@@ -121,6 +121,7 @@ def run_one(bl, v, target_deg, label, out_dir):
 def main():
     ap = argparse.ArgumentParser(description="旋转中心（定位轮 offset）实车标定")
     ap.add_argument("--base", default="http://127.0.0.1:8000", help="后端地址")
+    ap.add_argument("--device", required=True, help="设备 id（见 /api/status）")
     ap.add_argument("-v", "--volt-pct", type=float, default=25.0,
                     help="原地转的目标转速 pct（默认 25；抖就降，慢就升）")
     ap.add_argument("-t", "--target-deg", type=float, default=360.0,
@@ -136,7 +137,7 @@ def main():
     if abs(args.target_deg) < 30:
         raise ValueError("-t 至少 30°，太小 Δθ 的相对误差没意义")
 
-    with BackendLink(args.base) as bl:
+    with BackendLink(args.base, args.device) as bl:
         out_dir = bl.out_path("cal_rotation_center_%s" % args.tag)   # 每向一段原始 CSV
         os.makedirs(out_dir, exist_ok=True)
         missing = [n for n in WANT if n not in bl.monitor_table]

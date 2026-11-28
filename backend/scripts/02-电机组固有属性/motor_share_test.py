@@ -43,6 +43,7 @@ PNG_GROUPS = [
 def main() -> None:
     ap = argparse.ArgumentParser(description="闭环载荷分流标定 volt_factor（悬空）")
     ap.add_argument("--base", default="http://127.0.0.1:8000")
+    ap.add_argument("--device", required=True, help="设备 id（见 /api/status）")
     ap.add_argument("--targets", default="15,30", help="目标速度档 pct，逗号分隔")
     ap.add_argument("--hold", type=float, default=4.0, help="每档稳态窗时长 s")
     ap.add_argument("--settle", type=float, default=1.0, help="每档起稳等待 s")
@@ -53,7 +54,7 @@ def main() -> None:
     targets = [float(t) for t in args.targets.split(",") if t.strip()]
 
     want = CUR + VACT + [RPM["L"], RPM["R"], "左指令转速", "右指令转速"]
-    with BackendLink(args.base) as bl:
+    with BackendLink(args.base, args.device) as bl:
         out_dir = bl.out_path("motor_share_%s" % args.tag)   # 每档一段原始 CSV
         os.makedirs(out_dir, exist_ok=True)
         bl.stop_move()   # 交出底盘：is_busy 期间 0x85 被固件拒绝（boot 默认手柄控车）

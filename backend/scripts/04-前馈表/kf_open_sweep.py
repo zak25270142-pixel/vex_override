@@ -55,6 +55,7 @@ def tval(bl: BackendLink, name: str, default: float) -> float:
 def main() -> None:
     ap = argparse.ArgumentParser(description="悬空组级开环扫描，反解 kf 前馈表")
     ap.add_argument("--base", default="http://127.0.0.1:8000")
+    ap.add_argument("--device", required=True, help="设备 id（见 /api/status）")
     ap.add_argument("--volts", default="0,1.0,1.6,2,3,4,5,6,8,10,12",
                     help="逗号分隔的指令电压档（V）")
     ap.add_argument("--settle", type=float, default=1.5, help="每档加压后稳定等待 s")
@@ -66,7 +67,7 @@ def main() -> None:
     want = list(RPM.values()) + list(VACT.values()) + CUR
     rows: list[dict] = []
 
-    with BackendLink(args.base) as bl:
+    with BackendLink(args.base, args.device) as bl:
         bl.stop_move()   # 交出底盘：is_busy 期间 0x84 被固件静默拒绝（boot 默认手柄控车）
         bl.sleep(0.3)
         # 开环直设电压要求速度环空闲：环活着会每 10ms 覆盖 0x84，读到被扶住的假数据

@@ -22,6 +22,7 @@ from seg_stats import seg_stats  # noqa: E402
 def main() -> None:
     ap = argparse.ArgumentParser(description="逐电机体检（单台加电看转速/电流）")
     ap.add_argument("--base", default="http://127.0.0.1:8000")
+    ap.add_argument("--device", required=True, help="设备 id（见 /api/status）")
     ap.add_argument("--volt", type=float, default=3.0, help="单台加电电压（V）")
     ap.add_argument("--hold", type=float, default=0.5, help="每台保持时间（秒）")
     ap.add_argument("--tag", default="run1",
@@ -33,7 +34,7 @@ def main() -> None:
     pos_names = ["全局X", "全局Y", "航向"]
 
     # with 退出时 __exit__ 自动收车收尾（刹车 / 停记录 / 退订 / 断连接）
-    with BackendLink(args.base) as bl:
+    with BackendLink(args.base, args.device) as bl:
         out_dir = bl.out_path("motor_check_%s" % args.tag)   # 每台一段原始 CSV
         os.makedirs(out_dir, exist_ok=True)
         # 0x84 组开环电压会自己把速度环踹开并保持（open_loop 态），不需要先停车。

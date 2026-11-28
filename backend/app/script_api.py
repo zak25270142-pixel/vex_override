@@ -14,7 +14,7 @@
 典型用法：
     from app.script_api import VexScript
 
-    v = VexScript()
+    v = VexScript(base, device)
     v.wait_connected()
     v.sub("x")                 # 登记记录（顺带把该项提升为高速推送）
     v.start_log()
@@ -57,28 +57,34 @@ def _as_list(v) -> list:
     return [v]
 
 
-class VexScript:
-    def __init__(self, base: str = "http://127.0.0.1:8000", timeout: float = 5.0,
-                 token: str | None = None) -> None:
-        """base 指向 Backend（默认本机 8000）；脚本和 Backend 通常同机，延迟 <1ms。
+class ScriptAPI:
+    def __init__(self, base: str, device: str, timeout: float = 5.0) -> None:
+        """base 指向 Backend；device 是 /api/status 里的设备 id，每个请求都带 ?device=。
 
-        token 是脚本会话标识，给了就随每个请求带上（X-Script-Token 头）——后端靠它
-        判断"这次写的人是不是当前持有写权的那个"。
+        session 是服务端发的写权凭证：claim() 成功后回填，此后随每个请求带
+        X-Script-Session 头；后端靠它判断是不是当前持有写权的那个会话。
         """
         self.base = base.rstrip("/")
+        self.device = device
         self.timeout = timeout
-        self.token = token
+        self.session: str | None = None
         # 复用连接：100Hz 轮询要是每拍新建 TCP，端口很快会被 TIME_WAIT 吃光
         self._sess = requests.Session()
-        if token:
-            # 挂在 session 默认头上：后续每个请求自动带，不用每处手动传
-            self._sess.headers["X-Script-Token"] = token
 
     # ---------- 内部 ----------
 
+    def _headers(self) -> dict:
+        """写权凭证有就带；读操作没领权时也能正常走。"""
+        return {"X-Script-Session": self.session} if self.session else {}
+
+    def _device_params(self, params: dict) -> dict:
+        """把 device 注入 query；不改调用方的 params 字典。"""
+        return {"device": self.device, **params}
+
     def _get(self, path: str, **params):
         """发 GET 取 JSON；HTTP >=400 抛 RuntimeError（带路径与响应体，便于定位）。"""
-        r = self._sess.get(f"{self.base}{path}", params=params, timeout=self.timeout)
+        r = self._sess.get(f"{self.base}{path}", params=self._device_params(params),
+                           headers=self._headers(), timeout=self.timeout)
         if r.status_code >= 400:
             raise RuntimeError(f"{path} -> {r.status_code}: {r.text}")
         return r.json()
@@ -87,7 +93,8 @@ class VexScript:
         """发 POST（body 转 JSON）取响应 JSON；HTTP >=400 抛 RuntimeError。"""
         if self._sess is None:
             raise RuntimeError("请先 pip install requests")
-        r = self._sess.post(f"{self.base}{path}", json=body or {}, timeout=self.timeout)
+        r = self._sess.post(f"{self.base}{path}", params={"device": self.device},
+                            json=body or {}, headers=self._headers(), timeout=self.timeout)
         if r.status_code >= 400:
             raise RuntimeError(f"{path} -> {r.status_code}: {r.text}")
         return r.json()
@@ -95,8 +102,8 @@ class VexScript:
     # ---------- 连接 / 目录 ----------
 
     def status(self) -> dict:
-        """当前脚本设备的运行态（连接/传输/abort），对应 /api/status/active。"""
-        return self._get("/api/status/active")
+        """本脚本设备的运行态（连接/传输/abort），对应 /api/status/{device}。"""
+        return self._get(f"/api/status/{self.device}")
 
     def wait_connected(self, timeout: float = 10.0) -> bool:
         """轮询等后端连上下位机。
@@ -118,7 +125,7 @@ class VexScript:
         """等到监控表或命令表到位。"""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            s = self._get("/api/status/active/columns")
+            s = self._get(f"/api/status/{self.device}/columns")
             if s.get("monitor_count", 0) > 0 or s.get("cmd_count", 0) > 0:
                 return True
             time.sleep(0.2)
@@ -284,19 +291,27 @@ class VexScript:
     def start_log(self) -> dict:
         return self._post("/api/log/start")
 
-    def end_log(self) -> dict:
-        return self._post("/api/log/end")
+    def end_log(self) -> None:
+        self._post("/api/log/end")
 
-    def claim_script(self) -> dict:
-        """领脚本写权（BackendLink.connect 里自动调，一般不用自己管）。"""
-        return self._post("/api/script/claim", {"token": self.token or ""})
+    def claim_script(self, expected_s: float = 180.0) -> str:
+        """领写权，拿服务端发的 session uuid（BackendLink.connect 里自动调）。
 
-    def release_script(self) -> dict:
+        预期时长到期 ×1.2 自动退权；脚本正常收尾由 BackendLink.close 主动 release。
+        """
+        resp = self._post("/api/script/claim", {"expected_s": expected_s})
+        self.session = resp["session"]
+        return self.session
+
+    def release_script(self) -> None:
         """还写权，让下一个脚本能立刻接管（BackendLink.close 里自动调）。"""
-        return self._post("/api/script/release", {"token": self.token or ""})
+        if self.session:
+            self._post("/api/script/release", {"session": self.session})
+            self.session = None
 
     def print_log(self, path: str | None = None, names=None,
-                  csv: bool = True, meta: bool = False, plot: bool = False) -> dict:
+                  csv: bool = True, meta: bool = False, plot: bool = False,
+                  if_clear: bool = False) -> dict:
         """导出记录并在本机打印摘要。path 是**基名**，不带后缀。
 
         产物按开关组合：<基名>.csv / <基名>.meta.json / <基名>.png，共 5 种合法组合：
@@ -310,6 +325,7 @@ class VexScript:
         meta 只能跟 csv 一起；三个开关全 False / meta 脱离 csv 都抛 ValueError。
         names 指定只导出这几项（中文名或 index，可混），不给=全部已登记项。
         记录缓冲在 end_log 之后仍在（下次 start_log 才清），可以换组合反复导出。
+        if_clear=True 导出成功后清空缓冲释放池；默认 False，最后一次导出才置 True。
         不传 path 则默认落后端 pytest/probe_data/log_<时间戳>。
         返回体带 files（各产物绝对路径）、columns（csv 列名）、missing（每列空单元格数）。
         """
@@ -320,7 +336,7 @@ class VexScript:
             {
                 "path": path,
                 "names": None if names is None else _as_list(names),
-                "csv": csv, "meta": meta, "plot": plot,
+                "csv": csv, "meta": meta, "plot": plot, "if_clear": if_clear,
             },
         )
         print(json.dumps(info, ensure_ascii=False, indent=2))
@@ -359,7 +375,7 @@ class VexScript:
         顺手还写权：也靠 close 兜底，忘了 Release 的脚本不会把机器锁死。
         """
         # 还写权失败不能挡住关连接（后端可能已经重启了）
-        if self.token:
+        if self.session:
             try:
                 self.release_script()
             except Exception:
@@ -379,10 +395,10 @@ class BackendLink:
     """测试脚本的通信底座：脚本只发命令，数据记录/统计交给后端。
 
     构造即就绪（自动等连上、等目录、清 abort、拉目录），不用再写一遍前置检查：
-        bl = BackendLink()
+        bl = BackendLink(base, device)
 
     惯用写法（脚本决定记什么；每段测量自己收一段，段起点就是本段零点）：
-        bl = BackendLink()
+        bl = BackendLink(base, device)
         bl.sub(["左0转速", "左0实际电压"])       # 登记要记录的项
         for v in voltages:
             bl.start_log()                       # 每档一段独立记录
@@ -402,14 +418,17 @@ class BackendLink:
 
     def __init__(
         self,
-        base: str = "http://127.0.0.1:8000",
+        base: str,
+        device: str,
         connect: bool = True,
         timeout: float = 5.0,
+        expected_s: float = 180.0,
     ) -> None:
-        # 会话标识：后端靠它认"这次写的人是不是持有写权的那个"，一次只允许一个。
-        # 自动生成是为了让脚本作者什么都不用写——想要这个保护就得让"什么都不做"就是对的。
-        self._token = uuid.uuid4().hex[:8]
-        self.v = VexScript(base, timeout=timeout, token=self._token)
+        # 来源标识：只给曲线建议防骚扰用（显示在建议条上溯源），不是写权凭证。
+        # 写权凭证由服务端 claim 发放，存在 self.v.session。
+        self._source = uuid.uuid4().hex[:8]
+        self._expected_s = expected_s
+        self.v = ScriptAPI(base, device, timeout=timeout)
         self.monitor_table: dict[str, int] = {}      # 中文名 -> index（重名保留 fast 槽）
         # 逐台电压影子，形状 = 命令的形状：外层是组，内层是该组各台电压。
         # 固件只有"组开环电压"，一次给齐一组，set_volt 用它把同组另外几台的当前值
@@ -437,7 +456,7 @@ class BackendLink:
 
     def __enter__(self) -> "BackendLink":
         """用 with 写法就不用每个脚本再抄一遍 try/finally 收车：
-            with BackendLink() as bl:
+            with BackendLink(base, device) as bl:
                 bl.sub(...); bl.start_log(); ...
         退出时 __exit__ 自动收车收尾（刹车/停记录/退订/断连接）。"""
         return self
@@ -467,7 +486,7 @@ class BackendLink:
 
     def _claim(self) -> None:
         """领写权；抢不到就把后端的话原样抛出来让人看明白。"""
-        self.v.claim_script()
+        self.v.claim_script(self._expected_s)
 
     def fetch_tables(self) -> None:
         """拉监控 / 调参两张目录建名字→index 表（列表位置即 index）；同名条目保留 fast 槽。
@@ -534,7 +553,7 @@ class BackendLink:
         后端收到的是 index，不会有"订到另一个同名槽"的歧义。
         """
         return self.v.suggest_chart(
-            [self.resolve(g) for g in groups], note=note, source=self._token
+            [self.resolve(g) for g in groups], note=note, source=self._source
         )
 
     def clear_subs(self) -> None:
@@ -549,9 +568,9 @@ class BackendLink:
         """开始记录：以此刻为时间轴零点，记哪些项由 sub(..., 'log') 先登记。"""
         return self.v.start_log()
 
-    def end_log(self) -> dict:
-        """结束本段记录（停止收集样本），返回本段样本数与丢弃数。"""
-        return self.v.end_log()
+    def end_log(self) -> None:
+        """结束本段记录（停止收集样本）。要帧数/丢弃数用 /api/log 状态查询。"""
+        self.v.end_log()
 
     def print_log(self, path: str | None = None, csv: bool = True,
                   meta: bool = False, plot: bool = False) -> dict:
@@ -641,7 +660,7 @@ class BackendLink:
     def _refresh_vals(self) -> None:
         """一次请求把最近问过的项全取回（后端对还没数据的项跳过，不会整批 404）。"""
         self._vals_at = time.monotonic()
-        idxs = sorted(self._watch)
+        idxs = list(self._watch)
         if not idxs:
             return
         try:
@@ -774,7 +793,7 @@ class BackendLink:
         （见 04-前馈表/cal_kf_table.py 的 volt_stop），本方法不代劳。
 
         前三步每步单独 try：abort 置位时它们都会被 /api/cmd 挡回 409，
-        别让它们打断后面的退订和关连接。
+        别让它们打断后面的退订和关连接
         """
         for step in (self.stop_move, self.end_log, self.clear_subs):
             try:

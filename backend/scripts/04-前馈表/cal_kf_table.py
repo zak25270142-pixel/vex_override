@@ -257,6 +257,7 @@ def plot_result(path: Path, curve: dict, table: dict, verify: list) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description="kf 前馈表标定（着地）")
     ap.add_argument("--base", default="http://127.0.0.1:8000")
+    ap.add_argument("--device", required=True, help="设备 id（见 /api/status）")
     ap.add_argument("--volts", default="3,4,5,6,7,8,9,10,11,12",
                     help="开环扫压档位（V）")
     ap.add_argument("--nodes", default="0,10,25,50,75,100",
@@ -287,7 +288,7 @@ def main() -> None:
     table = {s: [] for s in sides}
     verify_rows = []
 
-    with BackendLink(args.base) as bl:
+    with BackendLink(args.base, args.device) as bl:
         bl.stop_move()          # 着地测试前先收车并解除手柄占用
         bl.sleep(0.4)
         bl.clear_subs()

@@ -17,7 +17,8 @@
   "max_groups": 4,
   "max_items": 4,
 
-  "max_frames": 5000,
+  "log_pages": 20,
+  "log_page_size": 500,
   "same_tick_ms": 2.0,
   "pytest_dir": "pytest",
 
@@ -33,6 +34,7 @@
   "ws_bind_host": "0.0.0.0",
   "ws_bind_port": 8889,
   "serial_port": "",
+  "serial_baud": 115200,
   "serial_match_vids": ["0x2888"],
   "serial_match_desc": ["vex", "user"],
   "serial_round_gap_s": 0.0,
