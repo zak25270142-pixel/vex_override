@@ -3,7 +3,7 @@
 
 #include "stdint.h"
 
-typedef enum
+enum VALUE_TYPE : uint8_t
 {
     type_uint8_t = 0,
     type_uint16_t,
@@ -19,11 +19,14 @@ typedef enum
     type_bool,
     type_on_off,
     type_color,
-    type_other,
-} VALUE_TYPE;
+    type_other, // default
 
-// 一个 VALUE_TYPE 在协议帧里占几个字节；str/other 无定长，返回 0 表示不可发。
-uint8_t value_size(VALUE_TYPE type);
+    type_enum_first = 0xA0, // 扩展枚举段起点
+    type_enum_last = 0xDF,  // 段末：共 64 张
+};
+
+// 一个 type 在协议帧里占几个字节；str/other 无定长，返回 0 表示不可发。
+uint8_t value_size(uint8_t type);
 
 // 几何常量与角度换算
 constexpr float math_pi = 3.1415927f;

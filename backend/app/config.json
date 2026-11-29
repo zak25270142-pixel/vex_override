@@ -7,6 +7,8 @@
   "req_list_max": 48,
   "cmd_action_min": 128,
   "cmd_action_max": 159,
+  "enum_type_min": "0xA0",
+  "enum_type_max": "0xDF",
   "fw_lag_stale_ms": 300,
   "fw_lag_extrapolate_cap_ms": 60000,
 

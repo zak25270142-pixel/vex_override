@@ -1,4 +1,5 @@
 #include "key_set.h"
+#include "columns_and_comm.h"
 
 vex::controller Remote_Controller = vex::controller(vex::primary); // 生成遥控 类
 
@@ -16,10 +17,6 @@ Control_key key_back;
 Control_key key_shift;
 Control_key key_remote;
 
-KEY_ITEM key_table[] = {
-    {"遥控开关", PRESS(key_remote), RELEASE(key_remote), false},
-};
-const uint8_t key_table_count = sizeof(key_table) / sizeof(key_table[0]);
 
 Screen_Button button1(nullptr); // 暂不关联逻辑键，且不可用
 Screen_Button button2(nullptr);
@@ -39,14 +36,10 @@ void key_init1()
     Brain.Screen.pressed(screen_pressed_callback);
     Brain.Screen.released(screen_released_callback);
     // 遥控器手柄回调
-    Remote_Controller.Axis1.changed([]()
-                                    { right_axis.refresh(Remote_Controller.Axis1.value(), Remote_Controller.Axis2.value()); });
-    Remote_Controller.Axis2.changed([]()
-                                    { right_axis.refresh(Remote_Controller.Axis1.value(), Remote_Controller.Axis2.value()); });
-    Remote_Controller.Axis3.changed([]()
-                                    { left_axis.refresh(Remote_Controller.Axis4.value(), Remote_Controller.Axis3.value()); });
-    Remote_Controller.Axis4.changed([]()
-                                    { left_axis.refresh(Remote_Controller.Axis4.value(), Remote_Controller.Axis3.value()); });
+    Remote_Controller.Axis1.changed([]() { right_axis.refresh(Remote_Controller.Axis1.value(), Remote_Controller.Axis2.value()); });
+    Remote_Controller.Axis2.changed([]() { right_axis.refresh(Remote_Controller.Axis1.value(), Remote_Controller.Axis2.value()); });
+    Remote_Controller.Axis3.changed([]() { left_axis.refresh(Remote_Controller.Axis4.value(), Remote_Controller.Axis3.value()); });
+    Remote_Controller.Axis4.changed([]() { left_axis.refresh(Remote_Controller.Axis4.value(), Remote_Controller.Axis3.value()); });
     // 手柄方向绑定
     left_axis.left_state = &key_left;
     left_axis.right_state = &key_right;

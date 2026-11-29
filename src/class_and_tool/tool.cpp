@@ -4,8 +4,10 @@
 #include <string.h>
 
 // 一个 VALUE_TYPE 在协议帧里占几个字节；str/other 无定长，返回 0 表示不可发。
-uint8_t value_size(VALUE_TYPE type)
+uint8_t value_size(uint8_t type)
 {
+    if (type >= type_enum_first && type <= type_enum_last)
+        return 1; // 扩展枚举段（见各表的 VALUE_TYPE_EXPAND）：存的是 label 下标
     switch (type)
     {
     case type_uint8_t:
@@ -33,6 +35,11 @@ uint8_t value_size(VALUE_TYPE type)
 
 void value_to_str(void *ptr, char *str_buffer, uint8_t type)
 {
+    if (type >= type_enum_first && type <= type_enum_last) // 扩展枚举段
+    {
+        snprintf(str_buffer, 25, "%u", (unsigned)*(uint8_t *)ptr); // 枚举码：屏上只给原始下标
+        return;
+    }
     switch (type)
     {
     case type_uint8_t:

@@ -3,13 +3,13 @@
 
 两类字段：
   - 协议适配（frame_head / max_payload / discovery_* / req_list_max /
-    cmd_action_* / fw_lag_*）：下位机千奇百怪、各家自己扩展，上位机源码恒定不碰，
+    cmd_action_* / enum_type_* / fw_lag_*）：下位机千奇百怪、各家自己扩展，上位机源码恒定不碰，
     靠这里对齐手头这台固件的帧头、帧长、发现帧约定等。固件改了就改这里。
   - 后端运行参数（重发 / 攒包 / 探测 / 心跳 / 日志）：改错只影响快慢或丢包。
 
 JSON 没有注释语法，每个字段"为什么是这个数"写在下面的字段说明里；README 的
-配置表再列一遍。字段名与键一一对应；唯一例外是 *_ms 配置在加载时换算成 *_s
-字段（JSON 继续用毫秒，运行时统一用秒）。代码里只写 CONFIG.<字段>。
+配置表再列一遍。字段名与键一一对应；两处例外在加载时换算：*_ms → *_s（JSON 用毫秒、运行时用秒），
+enum_type_* 的 0x 字符串 → int（JSON 与固件同写法、运行时是数字）。代码里只写 CONFIG.<字段>。
 """
 
 import json
@@ -39,6 +39,10 @@ class Config:
     cmd_action_min: int
     cmd_action_max: int
     """动作命令段 [min,max]（0x80~0x9F），也是 cmd 目录表下标换算基准。"""
+    enum_type_min: int
+    enum_type_max: int
+    """自定义枚举 type_id 段 [min,max]（0xA0~0xDF）；JSON 用 "0xA0" 十六进制字符串写，
+    加载时转 int。与固件 VALUE_TYPE 的 type_enum_first/last 静态一致，改前先对齐两端固件。"""
     fw_lag_stale_ms: int
     """监控项落后最新帧超过多少 ms 判旧，绑固件掉线巡视周期。"""
     fw_lag_extrapolate_cap_ms: int
@@ -173,6 +177,10 @@ def _load() -> Config:
     raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
     for key in ("wait_response_timeout", "response_deadline", "min_gap"):
         raw[key + "_s"] = raw.pop(key + "_ms") / 1000.0
+    # 段边界按固件写法用 0x 字符串配，加载时转 int；int(x, 0) 也兼容十进制裸数字
+    for key in ("enum_type_min", "enum_type_max"):
+        v = raw[key]
+        raw[key] = int(v, 0) if isinstance(v, str) else v
     return Config(**raw)
 
 

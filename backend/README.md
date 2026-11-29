@@ -59,6 +59,7 @@ JSON 没有注释语法，每个字段“为什么是这个数”的推理写在
 | `discovery_len_clear` | 255 | 清除登记哨兵 | 清除帧被当超长名丢弃 | 固件 `DISCOVERY_NAME_CLEAR` |
 | `req_list_max` | 48 | 目录补发 index 列表上限 | 固件整帧拒绝 | V5 / Hi3861 的 `REQ_BUF_CAP=48`（两端共用池，只放下标，单段上限 48） |
 | `cmd_action_min` / `cmd_action_max` | 128 / 159 | 动作命令段 | 命令被误判、停车失效 | 固件 `CMD_BASE` |
+| `enum_type_min` / `enum_type_max` | 0xA0 / 0xDF | 自定义枚举 type_id 段（hex 输入，自动转十进制） | 枚举值被当未知类型、码表解析错位 | 固件 `VALUE_TYPE::type_enum_first/last` |
 | `fw_lag_stale_ms` | 300 | 监控项判旧阈值 | 新鲜度误判 | 固件 `LINK_PATROL_TICKS=30` |
 | `fw_lag_extrapolate_cap_ms` | 60000 | lag 外推封顶 | 回绕后旧值被当新鲜 | 16 位时间戳 65.5s 回绕 |
 | `wait_response_timeout_ms` | 100 | 静默多久重发（ms） | 调小→无谓重发；调大→确认变慢 | — |

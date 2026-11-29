@@ -21,6 +21,7 @@ from .protocol import (
     CmdGet,
     CmdType,
     Proto,
+    CmdPost,
     ValueType,
     build_frame,
     build_frontend_chart_suggest,
@@ -34,9 +35,9 @@ def get_column(p: Proto, table_kind: str) -> list[Proto.KeyItem | Proto.CmdItem 
     """按表类型取整张表"""
     t = table_kind.lower()
     if t in ("monitor", "mon"):
-        table, base = p.cmd_table[CmdGet.RequestMonitor].table, 0
+        table, base = p.column(CmdPost.MonitorColumn).table, 0
     elif t in ("tunable", "tun"):
-        table, base = p.cmd_table[CmdGet.RequestTunable].table, 0
+        table, base = p.column(CmdPost.TunableColumn).table, 0
     elif t in ("cmd", "command", "commands"):
         table = {
             cmd: data
@@ -45,7 +46,7 @@ def get_column(p: Proto, table_kind: str) -> list[Proto.KeyItem | Proto.CmdItem 
         }
         base = CONFIG.cmd_action_min
     elif t in ("key", "keys"):
-        table, base = p.cmd_table[CmdGet.RequestKeyColumn].table, 0
+        table, base = p.column(CmdPost.NormalColumn).table, 0
     else:
         raise ValueError("type 必须是 monitor | tunable | cmd | key")
     # list() 快照：HTTP 线程读、rx 线程目录 burst 写（R1）
@@ -82,7 +83,7 @@ def read_item(p: Proto, index_or_name) -> dict:
     互为见证，不是替代关系。
     """
     idx = resolve_monitor(p, index_or_name)
-    c = p.cmd_table[CmdGet.RequestMonitor].table.get(idx)
+    c = p.column(CmdPost.MonitorColumn).table.get(idx)
     if c is None or c.type is None:
         raise KeyError(f"监控项尚无数据（先 push 订阅再 read）: {index_or_name}")
     # lag_ms：落后前沿多少 ms（mod 65536 相减，回绕/长间隔都精确）。
@@ -121,7 +122,7 @@ def read_items(p: Proto, keys: list, missing_ok: bool = False) -> list[dict]:
 
 
 def key_event(p: Proto, index_or_name, state: int) -> None:
-    """虚拟按键：按按键目录发一条下行 0x05 事件（脚本用）。
+    """虚拟按键：按按键目录发一条下行 0x03 事件（脚本用）。
 
     index_or_name: 按键 index(int) 或按键目录中文名(str)
     state        : 1=按下 0=抬起
@@ -181,7 +182,7 @@ def set_tunable_value(p: Proto, index_or_name, value) -> None:
     """
     check_abort(p)
     idx = resolve_tunable(p, index_or_name)
-    item = p.cmd_table[CmdGet.RequestTunable].table[idx]
+    item = p.column(CmdPost.TunableColumn).table[idx]
     # 与 cmd 同一把尺子按目录声明类型校验：数值项只收 int/float、
     # Color 项只收 "#RRGGBB" 字符串。字符串/None/列表一律 400，
     # 不再静默编 0——静默 0 会把笔误伪装成"生效且值为 0"
@@ -226,9 +227,9 @@ def resolve_monitor(p: Proto, index_or_name) -> int:
         return index_or_name
     name = str(index_or_name)
     # HTTP 传过来的 index 是字符串数字（如 "5"），先按数字解释
-    if name.isdigit() and int(name) in p.cmd_table[CmdGet.RequestMonitor].table:
+    if name.isdigit() and int(name) in p.column(CmdPost.MonitorColumn).table:
         return int(name)
-    idx = _name_index(p.cmd_table[CmdGet.RequestMonitor].table, name)
+    idx = _name_index(p.column(CmdPost.MonitorColumn).table, name)
     if idx is None:
         raise KeyError(f"监控项不存在: {index_or_name}")
     return idx
@@ -245,9 +246,9 @@ def resolve_tunable(p: Proto, index_or_name) -> int:
         return index_or_name
     name = str(index_or_name)
     # HTTP 传过来的 index 是字符串数字（如 "3"），先按数字解释（与 resolve_monitor 一致）
-    if name.isdigit() and int(name) in p.cmd_table[CmdGet.RequestTunable].table:
+    if name.isdigit() and int(name) in p.column(CmdPost.TunableColumn).table:
         return int(name)
-    idx = _name_index(p.cmd_table[CmdGet.RequestTunable].table, name)
+    idx = _name_index(p.column(CmdPost.TunableColumn).table, name)
     if idx is None:
         raise KeyError(f"调参项不存在: {index_or_name}")
     return idx
@@ -283,13 +284,13 @@ def resolve_key(p: Proto, index_or_name) -> int:
     抛错: KeyError 按键不在按键目录里
     """
     if isinstance(index_or_name, int):
-        if index_or_name not in p.cmd_table[CmdGet.RequestKeyColumn].table:
+        if index_or_name not in p.column(CmdPost.NormalColumn).table:
             raise KeyError(f"按键不存在: {index_or_name}")
         return index_or_name
     name = str(index_or_name)
-    if name.isdigit() and int(name) in p.cmd_table[CmdGet.RequestKeyColumn].table:
+    if name.isdigit() and int(name) in p.column(CmdPost.NormalColumn).table:
         return int(name)
-    idx = _name_index(p.cmd_table[CmdGet.RequestKeyColumn].table, name)
+    idx = _name_index(p.column(CmdPost.NormalColumn).table, name)
     if idx is None:
         raise KeyError(f"按键不存在: {index_or_name}")
     return idx
@@ -316,7 +317,7 @@ def sub(
     """
     idx = resolve_monitor(p, index_or_name)
     kind = kind.lower()
-    entry = p.cmd_table[CmdGet.RequestMonitor].table.get(idx)
+    entry = p.column(CmdPost.MonitorColumn).table.get(idx)
     name = entry.name if entry and entry.type is not None else None   # 目录没到就没有真名，别编空串
     result = {"index": idx, "name": name, "push": None, "log": None}
 
@@ -334,7 +335,7 @@ def sub(
             if p.api.log.recording and idx not in p.api.log.col_by_index:
                 logger.warning("记录期间新登记 %s：不进本段（列集合在 start_log 已定死），"
                                "要记它请重新 start_log",
-                               p.cmd_table[CmdGet.RequestMonitor].get_name(idx))
+                               p.column(CmdPost.MonitorColumn).get_name(idx))
             # 日志要有数据可记：不是高速推送就自动提升（前提/提升二选一，统一提升）
             if kind == "log":
                 if not entry.is_fast():
@@ -489,7 +490,7 @@ def log_frame(p: Proto, names=None):
         for i, c in p.api.log.col_by_index.items():
             index_by_col[c] = i
     idxs = [c for c in idxs if c < len(index_by_col)]
-    cols = [p.cmd_table[CmdGet.RequestMonitor].get_name(index_by_col[c]) for c in idxs]
+    cols = [p.column(CmdPost.MonitorColumn).get_name(index_by_col[c]) for c in idxs]
     if n == 0 or not cols:
         return pandas.DataFrame(numpy.zeros((0, len(cols))), columns=cols,
                             index=pandas.Index([], name="t_ms"))
@@ -628,7 +629,7 @@ an 就地转 400，别留到 JSON 序列化时才炸。
         if n in df.columns:
             seq[n] = df[n]
         else:
-            c = p.cmd_table[CmdGet.RequestMonitor].table.get(resolve_monitor(p, n))
+            c = p.column(CmdPost.MonitorColumn).table.get(resolve_monitor(p, n))
             if c is None or c.type is None or c.stamp is None:
                 # 目录还没到 / 只有目录初值没推送过，不能当实测值参与运算
                 missing[n] = "没有任何取值"
@@ -747,8 +748,8 @@ def _write_meta(p: Proto, target: Path, df) -> None:
     """
     cols = []
     for name in df.columns:
-        idx = _name_index(p.cmd_table[CmdGet.RequestMonitor].table, name)
-        c = p.cmd_table[CmdGet.RequestMonitor].table.get(idx) if idx is not None else None
+        idx = _name_index(p.column(CmdPost.MonitorColumn).table, name)
+        c = p.column(CmdPost.MonitorColumn).table.get(idx) if idx is not None else None
         cols.append({
             "index": -1 if idx is None else idx,
             "name": name,
@@ -760,7 +761,7 @@ def _write_meta(p: Proto, target: Path, df) -> None:
         "dropped": max(0, p.api.log.item_count - CONFIG.log_pages * CONFIG.log_page_size),
         "t_ms": "相对 start_log 零点的整数毫秒；每行一拍",
         "registered": [
-            {"index": i, "name": p.cmd_table[CmdGet.RequestMonitor].get_name(i)}
+            {"index": i, "name": p.column(CmdPost.MonitorColumn).get_name(i)}
             for i in p.api.log.registered
         ],
         "columns": cols,
@@ -808,7 +809,7 @@ def _write_plot(p: Proto, target: Path, df) -> None:
     # 按单位分组（保序：目录里先出现的单位在上）
     by_unit: dict[str, list[str]] = {}
     for name in df.columns:
-        idx = _name_index(p.cmd_table[CmdGet.RequestMonitor].table, name)
+        idx = _name_index(p.column(CmdPost.MonitorColumn).table, name)
         u = _mon_unit(p, -1 if idx is None else idx) or "值"
         by_unit.setdefault(u, []).append(name)
 
@@ -831,5 +832,5 @@ def _write_plot(p: Proto, target: Path, df) -> None:
 
 def _mon_unit(p: Proto, idx: int) -> str:
     """监控项单位（目录里带的，如 V / A / pct）；查不到返回空串。"""
-    c = p.cmd_table[CmdGet.RequestMonitor].table.get(idx)
+    c = p.column(CmdPost.MonitorColumn).table.get(idx)
     return c.unit if c else ""

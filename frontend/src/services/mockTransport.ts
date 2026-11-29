@@ -6,6 +6,7 @@
 import {
   CmdGet,
   CmdPost,
+  TableId,
   MonitorKind,
   ValueType,
   CmdSpec,
@@ -202,26 +203,12 @@ function cmdColumnFrame(c: MockCmd): Uint8Array {
     })
   // payload 头 2B = 后续内容长度（小端）
   const payload = [body.length & 0xff, (body.length >> 8) & 0xff, ...body]
-  return frame(CmdPost.CMDColumn, payload)
+  return buildFrame(CmdPost.CMDColumn, payload)
 }
 
 /** 用户命令段边界（与固件 communication.h 的 CMD_BASE 一致）：0x80~0x9F */
 const CMD_USER_MIN = 0x80
 const CMD_USER_MAX = 0x9f
-
-/** 通用封帧（响应帧的命令字不是 CmdGet，所以不能直接用 protocol.buildFrame） */
-function frame(cmd: number, payload: number[]): Uint8Array {
-  const out = new Uint8Array(payload.length + 3)
-  out[0] = loadPrefs().frameHead
-  out[1] = cmd
-  let xor = cmd
-  payload.forEach((b, i) => {
-    out[2 + i] = b
-    xor ^= b
-  })
-  out[out.length - 1] = xor
-  return out
-}
 
 /** 拼调参/监控目录帧：[index][type][tag][名长][名][单位长][单位][值]，与真机 send_column 同构。
     entries 显式带 index：全量取表内位置，补发取请求指定的下标 */
@@ -232,7 +219,7 @@ function columnFrames(cmd: number, entries: [number, MockItem][]): Uint8Array[] 
     const unitBytes = [...enc.encode(it.unit)]
     const payload = [i, it.type, it.tag, nameBytes.length, ...nameBytes, unitBytes.length, ...unitBytes]
     appendValue(payload, it.type, it.read())
-    return frame(cmd, payload)
+    return buildFrame(cmd, payload)
   })
 }
 
@@ -247,7 +234,7 @@ function packFrame(indices: number[]): Uint8Array {
     appendValue(body, monitorItems[i]!.type, monitorItems[i]!.read())
   }
   const t = Math.floor(performance.now()) & 0xffff // 模拟下位机毫秒时钟低16位
-  return frame(CmdPost.MonitorValue, [2 + body.length, t & 0xff, (t >> 8) & 0xff, ...body])
+  return buildFrame(CmdPost.MonitorValue, [2 + body.length, t & 0xff, (t >> 8) & 0xff, ...body])
 }
 
 export class MockTransport implements SerialTransport {
@@ -290,43 +277,56 @@ export class MockTransport implements SerialTransport {
     // 拒绝用内定err（0xC0|n）：1=下标超表 2=忙 3=命令字未注册——演示源照实模拟
     const respond = (echoPayload: number[], status = RespStatus.ok) =>
       this.emit(buildResponse(cmd, echoPayload, status))
-    /** 目录请求 [len][index...]：len=0 全量，非0=补发指定下标；越界返回 null（整帧拒绝） */
-    const parseColumnReq = (total: number): { indices: number[]; echo: number[] } | null => {
-      const len = data[2] ?? 0
-      const indices =
-        len === 0
-          ? Array.from({ length: total }, (_, i) => i)
-          : Array.from(data.subarray(3, 3 + len))
-      if (indices.some((i) => i >= total)) return null
-      return { indices, echo: Array.from(data.subarray(2, data.length - 1)) }
-    }
-    /** 收到即回：整表 0x80 + 1B 表项数，局部 0x00 */
+    /** 收到即回：只请求全量（payloadlen=1）时 0x80 + 1B 表项数，补发时 0x00 */
     const respondColumn = (echo: number[], count: number) =>
-      this.emit(buildResponse(cmd, echo, echo[0] === 0 ? RespStatus.ok_info : RespStatus.ok,
-        echo[0] === 0 ? [count & 0xff] : []))
-    /** burst 发完：仅 OK、无回显的传完通知，触发上位机完整性对照 */
-    const respondColumnDone = () => this.emit(buildResponse(cmd, [], RespStatus.ok))
-    const rejectColumn = () => respond(Array.from(data.subarray(2, data.length - 1)), RespStatus.index_error)
-    if (cmd === CmdGet.RequestTunable) {
-      const req = parseColumnReq(tunableItems.length)
-      if (!req) return rejectColumn()
-      respondColumn(req.echo, tunableItems.length)
-      columnFrames(
-        CmdPost.TunableColumn,
-        req.indices.map((i) => [i, tunableItems[i]!] as [number, MockItem]),
-      ).forEach((f) => this.emit(f))
-      respondColumnDone()
-    } else if (cmd === CmdGet.RequestMonitor) {
-      const req = parseColumnReq(monitorItems.length)
-      if (!req) return rejectColumn()
-      respondColumn(req.echo, monitorItems.length)
-      columnFrames(
-        CmdPost.MonitorColumn,
-        req.indices.map((i) => [i, monitorItems[i]!] as [number, MockItem]),
-      ).forEach((f) => this.emit(f))
-      this.startTimers()
-      respondColumnDone()
-    } else if (cmd === CmdGet.Subscribe) {
+      this.emit(buildResponse(cmd, echo, echo[0] === 1 ? RespStatus.ok_info : RespStatus.ok,
+        echo[0] === 1 ? [count & 0xff] : []))
+    /** burst 发完：回 [1][id] 的 OK，上位机据此认出是哪张表传完 */
+    const respondColumnDone = (tableId: number) =>
+      this.emit(buildResponse(cmd, [1, tableId], RespStatus.ok))
+    if (cmd === CmdGet.RequestColumn) {
+      // 目录请求统一入口：[payloadlen][id][index...]；payloadlen=0 请求表清单
+      const payloadLen = data[2] ?? 0
+      if (payloadLen === 0) {
+        this.emit(buildResponse(cmd, [0], RespStatus.ok_info, [
+          TableId.Tunable, tunableItems.length,
+          TableId.Monitor, monitorItems.length,
+          TableId.Command, mockCommands.length,
+        ]))
+        return
+      }
+      const tableId = data[3]!
+      const n = Math.max(0, payloadLen - 1)
+      const echo = Array.from(data.subarray(2, data.length - 1))
+      const reqIndices = (total: number) =>
+        n === 0 ? Array.from({ length: total }, (_, i) => i) : Array.from(data.subarray(4, 4 + n))
+      if (tableId === TableId.Tunable || tableId === TableId.Monitor) {
+        const items = tableId === TableId.Tunable ? tunableItems : monitorItems
+        const indices = reqIndices(items.length)
+        if (indices.some((i) => i >= items.length))
+          return this.emit(buildResponse(cmd, echo, RespStatus.index_error))
+        respondColumn(echo, items.length)
+        columnFrames(
+          tableId === TableId.Tunable ? CmdPost.TunableColumn : CmdPost.MonitorColumn,
+          indices.map((i) => [i, items[i]!] as [number, MockItem]),
+        ).forEach((f) => this.emit(f))
+        if (tableId === TableId.Monitor) this.startTimers()
+        respondColumnDone(tableId)
+      } else if (tableId === TableId.Command) {
+        const indices = reqIndices(mockCommands.length)
+        if (indices.some((i) => i >= mockCommands.length))
+          return this.emit(buildResponse(cmd, echo, RespStatus.index_error))
+        // 命令目录：按请求的下标逐条发（全量=全部），分拍发出，模拟真机分批轮转；末批后回 OK+总条数
+        indices.forEach((slot, k) => {
+          setTimeout(() => this.cb.onData(cmdColumnFrame(mockCommands[slot]!)), k * 10)
+        })
+        setTimeout(() => respondColumn(echo, mockCommands.length), indices.length * 10)
+      } else {
+        this.emit(buildResponse(cmd, echo, RespStatus.index_error))
+      }
+      return
+    }
+    if (cmd === CmdGet.Subscribe) {
       // [index][tag]，与真机 merge_subscribe_tag 同语义：
       // 只合并上位机的 SUB/FAST 两位，GETTER/KIND 等本机位保留；bit7=0 即退订；index=0xFF 全部生效
       const index = data[2]!
@@ -348,14 +348,6 @@ export class MockTransport implements SerialTransport {
       const v = decodeValueLE(data.subarray(3, 11), it.type)
       tunableState[index] = v
       respond(Array.from(data.subarray(2, data.length - 1)), RespStatus.ok)
-    } else if (cmd === CmdGet.RequestCommand) {
-      // 命令目录：按请求的下标逐条发（全量=全部），分拍发出，模拟真机分批轮转；末批后回 OK+总条数
-      const req = parseColumnReq(mockCommands.length)
-      if (!req) return rejectColumn()
-      req.indices.forEach((slot, k) => {
-        setTimeout(() => this.cb.onData(cmdColumnFrame(mockCommands[slot]!)), k * 10)
-      })
-      setTimeout(() => respondColumn(req.echo, mockCommands.length), req.indices.length * 10)
     } else if (cmd >= CMD_USER_MIN && cmd <= CMD_USER_MAX) {
       // 动作命令：演示源不执行真动作，但照真机回 OK 回执
       respond(Array.from(data.subarray(2, data.length - 1)))

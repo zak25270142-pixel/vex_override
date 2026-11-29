@@ -16,8 +16,8 @@ export enum CmdPost {
   MonitorColumn = 1,
   /** 动作命令目录：[命令字][tag][名长][名][参数量][字段描述...]，一条命令一帧 */
   CMDColumn = 2,
-  /** 按键目录：[index][name_len][name]，一项一帧（name_len 1~16） */
-  KeyColumn = 3,
+  /** 一维名称表：[id][index][名称长度][名称]，一项一帧。id=0x03 按键，0xA0~0xDF 枚举码表 */
+  NormalColumn = 3,
   /** 监控值帧：[payloadlen][time 2B]([index][值])×N */
   MonitorValue = 4,
   /** 通用响应帧：[L][原话cmd][status][附加段][原话payload]，status 固定在 p[2] */
@@ -37,26 +37,34 @@ const CMD_POST_VALUES: ReadonlySet<number> = new Set<number>(
 
 /** 上位机 → 主控 */
 export const enum CmdGet {
-  /** 目录请求与上行目录帧同号（0~3） */
-  RequestTunable = 0,
-  RequestMonitor = 1,
-  RequestCommand = 2,
-  /** 请求按键目录，payload 同 requestColumn：[len][index...]，len=0 全量；与上行 KeyColumn 同号 */
-  RequestKeyColumn = 3,
+  /**
+   * 目录请求统一入口：payload = [payloadlen][id][index...]。
+   * payloadlen=0 请求表清单；payloadlen=1 请求该表全量；payloadlen=1+n 只补发这 n 项。
+   * id 见 TableId：基础表 0x00~0x03，枚举码表 0xA0~0xDF。
+   */
+  RequestColumn = 0,
   /** 订阅改档：[index][tag] */
-  Subscribe = 4,
-  /** 调参写入：[index][value×8B 定长]，类型查调参表，不足 8B 高位补零。
-      ⚠ 5 与上行 CmdPost.Response 同值但方向相反，靠方向自解释。 */
-  SetTunable = 5,
+  Subscribe = 1,
+  /** 调参写入：[index][value×8B 定长]，类型查调参表，不足 8B 高位补零。 */
+  SetTunable = 2,
   /**
    * 按键事件（下行）：[index][state]。state 是"接下来的期望电平"（1=按下 0=抬起），
    * 按下/松开回调各对应一次边沿；同一电平重复下发不产生新边沿 → 幂等，重发安全。
    * 固件处理完必须回 Response（与动作命令同等待遇），否则后端按 0.1s 超时重发。
    */
-  KeyEvent = 6,
-  /** 0x07 起留空，扩展时再安排 */
+  KeyEvent = 3,
   /** 心跳：每 80ms 发一帧，无 payload，整帧 A5 FF FF */
   Ping = 0xff,
+}
+
+/** 目录表标识：基础表与上行目录帧同号，枚举码表 0xA0~0xDF 由下位机决定 */
+export const enum TableId {
+  Tunable = 0,
+  Monitor = 1,
+  Command = 2,
+  Key = 3,
+  EnumBase = 0xa0,
+  EnumLast = 0xdf,
 }
 
 /** 值类型，编号必须与 my_main.h 的 VALUE_TYPE 一致 */
@@ -134,9 +142,13 @@ export function valueSize(type: ValueType): number {
     case ValueType.Color:
       return 3
     default:
-      return 0
+      // 0xA0~0xDF 是自定义枚举类型，值固定 1B（码表从 NormalColumn 帧取）
+      return type >= 0xa0 && type <= 0xdf ? 1 : 0
   }
 }
+
+/** 枚举 type_id → 类型名，来自总表（id=0xDF），收到码表帧时由 store 登记；typeName 查它 */
+export const enumTypeNames: Record<number, string> = {}
 
 /** 类型中文名（表头/调试用） */
 export function typeName(type: ValueType): string {
@@ -155,6 +167,7 @@ export function typeName(type: ValueType): string {
     [ValueType.OnOff]: 'on_off',
     [ValueType.Color]: 'color',
   }
+  if (type >= 0xa0 && type <= 0xdf) return enumTypeNames[type] ?? `enum_0x${type.toString(16)}`
   return names[type] ?? 'unknown'
 }
 
@@ -233,6 +246,16 @@ export class KeyColumnEvent {
   constructor(readonly item: KeyColumnItem) {}
 }
 
+/** 一条枚举码表项：typeId 0xA0~0xDF，value 即枚举存储值，label 是中文标签。一值一帧 */
+export class EnumColumnEvent {
+  readonly kind = 'enumColumn'
+  constructor(
+    readonly typeId: number,
+    readonly value: number,
+    readonly label: string,
+  ) {}
+}
+
 export class ResponseEvent {
   readonly kind = 'response'
   constructor(
@@ -256,6 +279,7 @@ export type RxEvent =
   | ValueEvent
   | CmdColumnEvent
   | KeyColumnEvent
+  | EnumColumnEvent
   | ResponseEvent
   | PongEvent
 
@@ -286,7 +310,7 @@ export const enum RespStatus {
   ok = 0x00,
   retry = 0x40,
   xor_error = 0x41,
-  retry_info = 0x60,
+  retry_info = 0x60, // 需补发 + 1B 附加：目录请求里是"本次已受理几项"，少于请求数即池满
   ok_info = 0x80,
   reject = 0xc0,
   index_error = 0xc1,
@@ -375,7 +399,8 @@ function decodeValue(d: DataView, off: number, type: ValueType): any {
       return '#' + [r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('')
     }
     default:
-      return 0
+      // 自定义枚举 0xA0~0xDF：返回原始 1B 值，显示层查 NormalColumn 码表翻中文
+      return type >= 0x80 && type <= 0xff ? d.getUint8(off) : 0
   }
 }
 
@@ -561,21 +586,14 @@ export function decodeFrontendFrame(d: Uint8Array): FrontendFrame | null {
   return null
 }
 
-/** 目录请求帧：[len 1B][index...]；len=0 全量，非0=只补发这些下标。
-    补发由后端算缺失项后发起（不清已收目录）；直连串口模式同理。 */
-function requestColumn(cmd: number, indices?: number[]): Uint8Array {
+/** 目录请求唯一入口：[payloadlen 1B][id 1B][index...]；id 省略=请求全部表（主控回清单，后端展开逐表全量），
+    index 省略=该表全发，给了 index=按表下标补发。补发由后端算缺失项后发起（不清已收目录）。 */
+export function requestColumn(tableId?: number, indices?: number[]): Uint8Array {
+  if (tableId === undefined) return buildFrame(CmdGet.RequestColumn, [0])
   const idx = indices ?? []
-  return buildFrame(cmd, [idx.length & 0xff, ...idx.map((i) => i & 0xff)])
+  return buildFrame(CmdGet.RequestColumn, [1 + idx.length, tableId, ...idx.map((i) => i & 0xff)])
 }
 
-/** 请求调参目录（indices 省略/空=全量） */
-export function requestTunable(indices?: number[]): Uint8Array {
-  return requestColumn(CmdGet.RequestTunable, indices)
-}
-/** 请求监控目录（indices 语义同 requestTunable） */
-export function requestMonitor(indices?: number[]): Uint8Array {
-  return requestColumn(CmdGet.RequestMonitor, indices)
-}
 /**
  * 改订阅档位；index=0xff 对全部生效。
  * 只发上位机负责的两个位（SUB/FAST），下位机合并时保留 GETTER/KIND 等本机位；
@@ -592,14 +610,6 @@ export function ping(): Uint8Array {
 /** 调参写入帧：[index][value 8B]，主控回通用 Response 确认 */
 export function setTunable(index: number, type: ValueType, value: any): Uint8Array {
   return buildFrame(CmdGet.SetTunable, [index, ...encodeValue8(type, value)])
-}
-/** 请求动作命令目录（主控分批回 CMDColumn；indices 语义同 requestTunable） */
-export function requestCommand(indices?: number[]): Uint8Array {
-  return requestColumn(CmdGet.RequestCommand, indices)
-}
-/** 请求按键目录（indices 语义同 requestTunable） */
-export function requestKeyColumn(indices?: number[]): Uint8Array {
-  return requestColumn(CmdGet.RequestKeyColumn, indices)
 }
 /**
  * 动作命令下发帧：Cmd 就是命令字本身（0x80~0x9F，不是 CmdGet 段），
@@ -653,17 +663,6 @@ function columnLen(p: Uint8Array, len: number): number {
 function cmdColumnLen(p: Uint8Array, len: number): number {
   if (len < 2) return -1 // 长度前缀还没收齐
   return 2 + (p[0]! | (p[1]! << 8))
-}
-
-/**
- * 按键目录帧的 payload 总长：[index][name_len][name]，name_len 1~16。
- * 收够 2B 即可定长；name_len 非法返回 -2（调用方回找帧头），还不够返回 -1。
- */
-function keyColumnLen(p: Uint8Array, len: number): number {
-  if (len < 2) return -1
-  const nameLen = p[1]!
-  if (nameLen === 0 || nameLen > 16) return -2
-  return 2 + nameLen
 }
 
 export class FrameParser {
@@ -758,14 +757,9 @@ export class FrameParser {
               } else {
                 this.expect = 1 + this.payload[0]!
               }
-            } else if (this.cmd === CmdPost.KeyColumn) {
-              // 按键目录：[index][name_len][name]，收够 2B 即定长；必须在 columnLen 兜底之前判定
-              const total = keyColumnLen(this.payload, this.len)
-              if (total === -2) {
-                this.state = RxState.WaitHead
-              } else if (total >= 0) {
-                this.expect = total
-              }
+            } else if (this.cmd === CmdPost.NormalColumn) {
+              // 一维名称表：[id][index][名称长度][名称]，收够 3B 即定长
+              if (this.len >= 3) this.expect = 3 + this.payload[2]!
             } else if (this.cmd === CmdPost.CMDColumn) {
               // 命令目录：payload 头 2B 就是内容长度，收够 2B 即定长
               const total = cmdColumnLen(this.payload, this.len)
@@ -844,14 +838,16 @@ export class FrameParser {
         }
         break
       }
-      case CmdPost.KeyColumn: {
-        // [index][name_len][name]
-        if (this.len < 2) return
-        const index = p[0]!
-        const nameLen = p[1]!
-        if (nameLen === 0 || nameLen > 16 || this.len < 2 + nameLen) return
-        const name = new TextDecoder('utf-8').decode(p.subarray(2, 2 + nameLen))
-        onEvent(new KeyColumnEvent({ index, name }))
+      case CmdPost.NormalColumn: {
+        // [id][index][名称长度][名称]：id=0x03 按键表（index→名称），0xA0~0xDF 枚举码表（value→标签）
+        if (this.len < 3) return
+        const tableId = p[0]!
+        const index = p[1]!
+        const textLen = p[2]!
+        if (this.len < 3 + textLen) return
+        const text = new TextDecoder('utf-8').decode(p.subarray(3, 3 + textLen))
+        if (tableId === TableId.Key) onEvent(new KeyColumnEvent({ index, name: text }))
+        else onEvent(new EnumColumnEvent(tableId, index, text))
         break
       }
       case CmdPost.CMDColumn: {

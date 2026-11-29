@@ -24,7 +24,7 @@ MENU::MENU(const struct MENU_ITEM *items,
 // 私有方法实现
 
 // 打印数值+单位或个性化打印（仅内存指针路径；GETTER 项走 print_item）
-void MENU::print_value(int32_t y, void *ptr, VALUE_TYPE type, const char *unit, bool bOpaque)
+void MENU::print_value(int32_t y, void *ptr, uint8_t type, const char *unit, bool bOpaque)
 {
     char str_buffer[STR_BUF_SIZE] = {32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, '\0'};
     switch (type)

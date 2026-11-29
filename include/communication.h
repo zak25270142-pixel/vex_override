@@ -1,7 +1,49 @@
 #ifndef __COMMUNICATION_H__
 #define __COMMUNICATION_H__
 
-#include "my_main.h"
+#include "tool.h"
+
+// 监控项 tag 单字节位域：bit7 订阅 / bit6 高速 / bit5 getter / bit4~3 预留 / bit2~0 语义种类。
+static constexpr uint8_t MENU_TAG_KIND_NONE = 0u;
+static constexpr uint8_t MENU_TAG_KIND_POS_X = 1u;
+static constexpr uint8_t MENU_TAG_KIND_POS_Y = 2u;
+static constexpr uint8_t MENU_TAG_KIND_YAW = 3u;
+
+// 表项常用默认 tag（组合预设，构造目录表时复用；不是位定义）
+static constexpr uint8_t monitor_tag_none = 0b00000000; // 不订阅
+static constexpr uint8_t monitor_tag_slow = 0b10000000; // 订阅 + 低速 + 内存指针
+static constexpr uint8_t monitor_tag_fast = 0b11000000; // 订阅 + 高速 + 内存指针
+static constexpr uint8_t monitor_tag_pos_x = 0b11000000 | MENU_TAG_KIND_POS_X;
+static constexpr uint8_t monitor_tag_pos_y = 0b11000000 | MENU_TAG_KIND_POS_Y;
+static constexpr uint8_t monitor_tag_yaw = 0b11000000 | MENU_TAG_KIND_YAW;
+
+typedef float (*MenuFloatGetter)();
+
+struct MENU_ITEM
+{
+    const char *item_name;
+    uint8_t data_type; // VALUE_TYPE 或 ENUM_TYPE 的值
+    void *data_ptr;
+    const char *Chinese_name;
+    const char *unit;
+    uint8_t tag; // 监控表用位域；调参表保持 0 即可
+    // 内存项（可读写）：ptr 为变量地址
+    constexpr MENU_ITEM(const char *name, uint8_t type, void *ptr, const char *c,
+                        const char *u = nullptr, uint8_t t = monitor_tag_none)
+        : item_name(name), data_type(type), data_ptr(ptr), Chinese_name(c), unit(u), tag(t)
+    {
+    }
+    // getter 只读项：固定 type_float；get 无参，返回 float；tag 自动置 bit5
+    MENU_ITEM(const char *name, MenuFloatGetter get, const char *c,
+              const char *u, uint8_t t)
+        : item_name(name), data_type(type_float), data_ptr(reinterpret_cast<void *>(get)),
+        Chinese_name(c), unit(u), tag((uint8_t)(t | 0b00100000))
+    {
+    }
+    bool is_getter() const { return get_bit(tag, 5); }
+    bool is_subscribed() const { return get_bit(tag, 7); }
+    bool is_fast() const { return get_bit(tag, 6); }
+};
 
 typedef uint8_t(*CmdFunc)(const uint8_t *p);
 // 一条动作命令的登记表项
@@ -38,9 +80,38 @@ struct KEY_ITEM
     bool level;           // 当前电平：true=按下；只由 Key_Event 差分与掉线强制释放改写
 };
 
+
 class USB_Comm
 {
 public:
+
+    // 命令字（下位机→上位机）。0x00~0x03 是目录帧：命令字本身就是表 id，不为它另起一套名字
+    enum Cmd_Post
+    {
+        Tun = 0x00,  // 调参目录帧
+        Mon = 0x01,  // 监控目录帧
+        Cmd = 0x02,  // 动作命令目录帧
+        Name = 0x03, // 一维名称表：按键，以及 0xA0~0xDF 的枚举码表
+
+        Monitor_Post = 0x04, // 监控值帧 Payload: [payloadlen 1B][time 2B]([index 1B][值?B取决于type])×N
+        Response = 0x05, // 通用响应帧 [L][原话cmd][status][附加段][原话payload]
+
+        Pong = 0xFF,
+    };
+
+    // 一张目录表
+    struct Column
+    {
+        uint8_t id;      // 基础表 = 上面的目录帧命令字（0x00~0x03）；枚举码表 = type_id
+        uint8_t count;   // 表项数
+        const void *src; // MENU_ITEM* / CMD_ITEM* / KEY_ITEM* / const char *const*（枚举码表标签表）
+        uint8_t need_tx; // 全量请求还剩几项待发
+        constexpr Column(uint8_t i, uint8_t c, const void *s)
+            : id(i), count(c), src(s), need_tx(0)
+        {
+        }
+    };
+
     // ---------- 通用响应帧（Response）的 status 字节 ----------
     // 帧: A5 | Response | L | 原话cmd | status | 附加段 | 原话payload | XOR
     enum RespStatus : uint8_t
@@ -64,35 +135,14 @@ public:
     };
 
 private:
-    // 命令字与上位机共用统一编号：四张目录对压在 0~3 连续，请求帧与上行目录帧同号。
-    enum Cmd_Post
-    {
-        Post_Tunable_Column = 0x00, // [index 1B][数据类型 1B][tag 1B][名称长度 1B][名称][单位长度 1B][单位][当前值?B取决于type]
-        Post_Monitor_Column = 0x01, // 监控目录；tag 为位域字节（见 my_main.h）
-        Post_CMD_Column = 0x02, // 动作命令目录帧：[命令字1B][tag 1B][名长][名][参数量][每参:类型+字段名长+字段名][bit7=1时:每参min+max，各按该参类型定宽]，一命令一帧
-        Post_Key_Column = 0x03, // 按键目录帧 [index 1B][名称长度 1B][名称]，一项一帧
-        Monitor_Post = 0x04, // 监控值帧 Payload: [payloadlen 1B][time 2B]([index 1B][值?B取决于type])×N
-        Response = 0x05, // 通用响应帧 [L][原话cmd][status][附加段][原话payload]
-        Pong = 0xFF,
-    };
+    // 命令字（上位机→下位机）：只在本类内用，不对外
     enum Cmd_Get
     {
-        Request_Tunable = 0x00, // Payload:[len 1B][index len B]：len=0全量；非0=只补发这些下标（单段最多 REQ_BUF_CAP 个，受池剩余空间约束）
-        Request_Monitor = 0x01, // 同上；接收后发送监控目录（推送由订阅位与链路状态决定）
-        Request_Command = 0x02, // 同 Request_Tunable 的 [len][index] 格式；分批回传动作命令目录
-        Request_KeyColumn = 0x03, // 同 Request_Tunable 的 [len][index] 格式；分批回传按键目录
-        Subscribe = 0x04, // [index 1B][tag 1B]
-        Set_Tunable = 0x05, // 固定9B: [index 1B][value 8B]
-        Key_Event = 0x06, // [index 1B][state 1B]：1=按下 0=抬起，电平幂等
+        Request_Column = 0x00, // Payload: [payloadlen 1B][id 1B][index...]；payloadlen=0 请求表清单
+        Subscribe = 0x01, // [index 1B][tag 1B]
+        Set_Tunable = 0x02, // 固定9B: [index 1B][value 8B]
+        Key_Event = 0x03, // [index 1B][state 1B]：1=按下 0=抬起，电平幂等
         Ping = 0xFF,
-    };
-    // 四张目录表的选择子：序号即 tables 数组下标
-    enum Table : uint8_t
-    {
-        TUN, // 调参表
-        MON, // 监控表
-        CMD, // 动作命令表
-        KEY, // 按键表
     };
     enum RxState
     {
@@ -107,7 +157,7 @@ private:
     static constexpr uint16_t MAX_PAYLOAD = 445;     // Payload上限445B：整帧最长448B
     static constexpr uint16_t CMD_WAIT_LEN = 0xFFFE; //等待长度的哨兵值
 
-    static constexpr uint8_t REQ_BUF_CAP = 48;  // 四张表共用的增量下标池，只放下标：tables[].tx_ptr 天然切段，48 个正好装满；与 config.req_list_max 同值，足够 4~5 张表
+    static constexpr uint8_t REQ_BUF_CAP = 48;  // 增量池容量（项）：各项固定 2B，环形 FIFO 收放；与 config.req_list_max 同值
     static constexpr uint16_t MAX_TX = 512;      // 每拍发送额度（字节）：USB 桥保守值，按整帧 len+3 计
     static constexpr uint8_t MON_PACK_MAX = 16; // 监控值帧最多并几项：满额先发一帧（最宽8B值也只有150B，payloadlen 1B 装得下）
     static constexpr uint8_t UNIT_MAX = 8;      // 目录帧单位名截断长度（字节），如 m/s、deg/s
@@ -120,7 +170,6 @@ private:
     static constexpr uint8_t KEY_NAME_MAX = 16;  // 按键名截断长度（字节）
 
     static constexpr uint8_t RESP_ECHO_MAX = 64;  // 原话payload截断处
-    static constexpr uint8_t RESP_INFO_MAX = 64;  // 附加段上限（当前基本是只针对ok+info）
     static constexpr uint16_t LINK_TIMEOUT_MS = 300; // 心跳超时：300ms 未收到 Ping 即断链
 
     RxState rx_state = wait_head;    // 当前处在接收的哪个阶段
@@ -130,27 +179,23 @@ private:
     uint16_t rx_expect = 0;          // 本帧Payload总共该收几个字节（由命令字查表得到）
     uint8_t rx_xor = 0;              // 从命令字开始逐字节累计的异或值，最后和收到的校验字节比
 
-    // 四张表的数据源
-    const MENU_ITEM *tunable_items;
-    MENU_ITEM *monitor_items;
-    const CMD_ITEM *cmd_items;
-    KEY_ITEM *key_items; // level 会被 Key_Event 差分与看门狗改写 ⇒ 不能是 const
-    // 每张目录表一份运行状态，按 Table 序号索引
-    struct TableState
-    {
-        uint8_t req_cmd;     // 本表目录请求/回执命令字
-        uint8_t count;       // 表项数
-        uint8_t need_tx = 0; // 全量请求还剩几项待发
-        uint8_t tx_ptr = 0;  // 增量段末（request_index_buf 下标）
-    };
-    TableState tables[4];
+    // 外部拼好的表数组（定义 + 运行状态），本类只持有指针
+    Column *columns;
+    uint8_t column_count = 0; // 实际张数：存在的表各占一格
 
     uint16_t tx_stamp = 0; // 本拍时间戳
     uint16_t can_use = MAX_TX;// 每拍发送额度
     uint8_t slow_cursor = 0; // 低速批扫描游标（表下标），只在成功发出低速项后推进
 
-    // 增量（补发）池：只放下标，四段天然由 tables[].tx_ptr 切出
-    uint8_t request_index_buf[REQ_BUF_CAP] = {};
+    // 增量（补发）池
+    struct PoolItem
+    {
+        uint8_t id;
+        uint8_t index;
+    };
+    PoolItem request_pool[REQ_BUF_CAP + 1] = {}; // 多开一格：rd==wr 判空
+    uint8_t pool_rd = 0;  // 下一个待发项
+    uint8_t pool_wr = 0;  // 下一个空位
 
     // 心跳看门狗
     uint16_t last_ping_ms = 0; // 上次收到 Ping 的时刻（ms 低 16 位）
@@ -161,11 +206,14 @@ private:
     // 发送缓冲
     uint8_t tx_frame[3 + MAX_PAYLOAD];
 
-    // 未知长度返回CMD_WAIT_LEN；0xFFFF表示不认识的命令
-    uint16_t cmd_payload_len(uint8_t cmd);
+    // 按协议 id 找 columns 下标；-1 = 这张表不存在。表按 id 查而不是按下标摆，所以允许缺表
+    int8_t find_table(uint8_t id) const;
 
     // 命令字落在0x80~0x9F且外部表里存在同index项时返回表项，否则nullptr
     const CMD_ITEM *find_cmd(uint8_t cmd) const;
+
+    // 未知长度返回CMD_WAIT_LEN；0xFFFF表示不认识的命令
+    uint16_t cmd_payload_len(uint8_t cmd);
 
     // 把一个参数项的当前值按协议写进out指向的缓冲，返回写了几个字节。
     uint8_t append_value(uint8_t *out, const MENU_ITEM &item);
@@ -176,8 +224,8 @@ private:
     // 补帧头、命令、校验后整帧发出
     void send_frame(uint8_t cmd, uint16_t len);
 
-    // 组一帧目录项并发出：kind 取 Table，返回整帧字节数（含 3B 头尾）。
-    uint16_t send_one_column(Table kind, uint8_t index);
+    // 组一帧目录项并发出：id 是协议 table_id，index 是表内下标（枚举表为 value）。返回整帧字节数（含 3B 头尾）。
+    uint16_t send_one_column(uint8_t id, uint8_t index);
 
     // 目录批：按内定优先级逐批发帧，发完一帧才扣预算；额度透支就本拍收工。
     // budget 为 uint16：扣成负数会回绕成 >MAX_TX 的大数，判透支用 >MAX_TX。
@@ -190,17 +238,15 @@ private:
                        const uint8_t *raw = nullptr, uint16_t raw_len = 0,
                        const uint8_t *info = nullptr, uint8_t info_len = 0);
 
-    // 校验并登记一次目录请求：len 是下标个数，p 指向 [len] 之后的 index 列表
-    uint8_t request_register(uint8_t len, const uint8_t *p, Table t, uint8_t *info);
-    void handle_column_request(Table t);// 处理一张表的目录请求
+    // 校验并登记一次目录请求：len 是下标个数，p 指向 id 之后的 index 列表
+    uint8_t request_register(uint8_t id, uint8_t len, const uint8_t *p, uint8_t *info);
+
     void handle_command(); // 一帧收齐且校验通过后按命令字直接回响应；目录/监控的批量推送留给tx_tick
     void monitor_tick(bool fast); // true=高速批；false=用剩余额度发低速批
 
 public:
-    USB_Comm(const MENU_ITEM *tunable, uint8_t tunable_len,
-             MENU_ITEM *monitor, uint8_t monitor_len,
-             const CMD_ITEM *cmds, uint8_t cmd_len,
-             KEY_ITEM *keys, uint8_t key_len);
+    // column 是外部拼好的表数组（顺序任意、缺表就少一行），count 由 sizeof 算出
+    USB_Comm(Column *column, uint8_t count);
 
     void init(); // 打开/dev/serial1原始FIFO
 

@@ -70,12 +70,17 @@ def build_response(echo_cmd: int, echo_payload: bytes = b"", status: int = RespS
 # 业务侧不提供这些函数：组帧是 Proto 实例的方法，类型/字段自查目录表。
 # 测试要能指定任意 type/cmd 造帧，所以这里用协议原语直接拼。
 
-def request_column(cmd: int, indices: list[int] | None = None) -> bytes:
-    """目录请求帧：indices=None/空=全量，非空=按表下标补发。"""
+def request_column(table_id: int, indices: list[int] | None = None) -> bytes:
+    """目录请求帧 [payloadlen][id][index...]：indices=None/空=整表，非空=补发这些下标。"""
     idx = list(indices or [])
     if len(idx) > CONFIG.req_list_max:
         raise ValueError(f"补发列表 {len(idx)} 项超上限 {CONFIG.req_list_max}，应改全量重拉")
-    return build_frame(cmd, bytes([len(idx)]) + bytes(idx))
+    return build_frame(CmdGet.RequestColumn, bytes([1 + len(idx), table_id]) + bytes(idx))
+
+
+def request_table_list() -> bytes:
+    """表清单请求：同一命令字，payloadlen=0。"""
+    return build_frame(CmdGet.RequestColumn, bytes([0]))
 
 
 def subscribe(index: int, sub: bool, fast: bool) -> bytes:
@@ -231,10 +236,10 @@ class _MockV5Core:
         # 四张表各一条目录倒计时（对应固件 dir_tun/dir_mon/dir_cmd/dir_key）：
         # q=待发项、pending=末批是否要回 OK 项数、cmd/echo/total=回执用
         self.tables: dict[str, dict] = {
-            "tunable": {"q": [], "pending": False, "cmd": 0, "echo": b"", "total": 0},
-            "monitor": {"q": [], "pending": False, "cmd": 0, "echo": b"", "total": 0},
-            "cmd": {"q": [], "pending": False, "cmd": 0, "echo": b"", "total": 0},
-            "key": {"q": [], "pending": False, "cmd": 0, "echo": b"", "total": 0},
+            "tunable": {"q": [], "pending": False, "cmd": 0, "echo": b"", "total": 0, "id": 0, "full": False},
+            "monitor": {"q": [], "pending": False, "cmd": 0, "echo": b"", "total": 0, "id": 1, "full": False},
+            "cmd": {"q": [], "pending": False, "cmd": 0, "echo": b"", "total": 0, "id": 2, "full": False},
+            "key": {"q": [], "pending": False, "cmd": 0, "echo": b"", "total": 0, "id": 3, "full": False},
         }
 
         # 待发帧队列（Pong 最优先，Response 兜底）
@@ -275,13 +280,8 @@ class _MockV5Core:
             self.link_ok = True
             self.pong_q.append(build_frame(CmdPost.Pong))
             return
-        if cmd in (
-            CmdGet.RequestTunable,
-            CmdGet.RequestMonitor,
-            CmdGet.RequestCommand,
-            CmdGet.RequestKeyColumn,
-        ):
-            self._on_table_request(cmd, p)
+        if cmd == CmdGet.RequestColumn:
+            self._on_column_request(cmd, p)
             return
         if cmd == CmdGet.Subscribe:
             self._on_subscribe(cmd, p)
@@ -299,46 +299,52 @@ class _MockV5Core:
         # 其余命令字：未注册
         self.resp_q.append(build_response(cmd, p, RespStatus.cmd_unknown))
 
-    def _on_table_request(self, cmd: int, p: bytes) -> None:
-        """目录请求 [len 1B][index...]：len=0 全量；非0=只补发这些下标。
+    _TABLE_ID = {"tunable": 0, "monitor": 1, "cmd": 2, "key": 3}
+    _ID_TABLE = {0: "tunable", 1: "monitor", 2: "cmd", 3: "key"}
+    _ITEMS = {"tunable": "tun", "monitor": "mon", "cmd": "cmd", "key": "key"}
 
-        与固件 request_register 同规则：超 config.req_list_max → reject_info + 上限值；
-        下标越界 → 0xC1 下标超表（回显原话 payload），主机端应改走全量重拉。
+    def _on_column_request(self, cmd: int, p: bytes) -> None:
+        """目录请求 [payloadlen][id][index...]：payloadlen=0 要表清单；=1 整表；=1+n 只补发 n 项。
+
+        与固件 handle_column_request 同规则：先认表，再校验下标；整表回 0x80+项数，局部回 0x00。
         """
-        key = (
-            "tunable"
-            if cmd == CmdGet.RequestTunable
-            else "monitor"
-            if cmd == CmdGet.RequestMonitor
-            else "key"
-            if cmd == CmdGet.RequestKeyColumn
-            else "cmd"
-        )
-        items = {"tunable": self.tun, "monitor": self.mon, "cmd": self.cmd, "key": self.key}[key]
         if len(p) < 1:
             return
         n = p[0]
         if n == 0:
+            # 表清单：info = [id][count] 成对
+            info = bytearray()
+            for key, tid in self._TABLE_ID.items():
+                info += bytes([tid, len(getattr(self, self._ITEMS[key]))])
+            self.resp_q.append(build_response(cmd, p, RespStatus.ok_info, bytes(info)))
+            return
+        if len(p) < 1 + n:
+            return
+        tid = p[1]
+        key = self._ID_TABLE.get(tid)
+        if key is None:
+            self.resp_q.append(build_response(cmd, p, RespStatus.index_error))
+            return
+        items = getattr(self, self._ITEMS[key])
+        idxs = list(p[2 : 1 + n])
+        if len(idxs) == 0:
             queue = list(items)
             total = len(items)
         else:
-            idxs = list(p[1 : 1 + n])
-            if n > CONFIG.req_list_max:
-                self.resp_q.append(build_response(cmd, p, RespStatus.reject_info, bytes([CONFIG.req_list_max])))
-                return
             if any(i >= len(items) for i in idxs):
                 self.resp_q.append(build_response(cmd, p, RespStatus.index_error))
                 return
             queue = [items[i] for i in idxs]
-            total = n
+            total = len(idxs)
         d = self.tables[key]
         d["q"] = queue
         d["pending"] = True
         d["cmd"] = cmd
         d["echo"] = p
+        d["id"] = tid
+        d["full"] = (len(idxs) == 0)
         d["total"] = total
-        # 收到即回：整表 0x80 + 表项数，局部 0x00；末批另回一帧无回显的传完通知
-        if p[0] == 0:
+        if d["full"]:
             self.resp_q.append(build_response(cmd, p, RespStatus.ok_info, bytes([total & 0xFF])))
         else:
             self.resp_q.append(build_response(cmd, p, RespStatus.ok))
@@ -400,11 +406,10 @@ class _MockV5Core:
 
     # ---------- 上行帧构造 ----------
 
-    def _table_frame(self, item: dict, cmd: int) -> bytes:
+    def _table_frame(self, item: dict, tid: int) -> bytes:
         """tunable/monitor 目录帧：[index][type][tag][名长][名][单位长][单位][值?]
 
-        str/other 值宽 0，帧到单位段即止（2026-10-25 协议行为）。
-        监控项表现值由 _sim_value 现算（目录帧带"当前值"，与固件 append_value 同）。
+        命令字就是表 id，payload 里不再重复 id（只有一维名称帧 0x03 才带 id）。
         """
         name_b = item["name"].encode("utf-8")
         unit_b = (item.get("unit") or "").encode("utf-8")
@@ -417,7 +422,7 @@ class _MockV5Core:
             if v is None:
                 v = self._sim_value(item, time.monotonic())
             payload += encode_value(item["type"], v)
-        return build_frame(cmd, bytes(payload))
+        return build_frame(tid, bytes(payload))
 
     def _cmd_table_frame(self, item: dict) -> bytes:
         """命令目录帧：[内容长度2B][命令字][tag][名长][名][参数量]([类型][字段名长][字段名])×N[bit7=1时:(min,max)×N]"""
@@ -441,10 +446,10 @@ class _MockV5Core:
         )
 
     def _key_table_frame(self, item: dict) -> bytes:
-        """按键目录帧：[index][名长][名]（无类型/单位/值，名长 1~16，UTF-8）"""
+        """按键目录帧：[id][index][名长][名]（命令字恒为 NormalColumn，id=0x03）"""
         name_b = item["name"].encode("utf-8")
         return build_frame(
-            CmdPost.KeyColumn, bytes([item["index"], len(name_b)]) + name_b
+            CmdPost.NormalColumn, bytes([3, item["index"], len(name_b)]) + name_b
         )
 
     def _value_frame(self, pack: list[dict], t_ms: int) -> bytes:
@@ -485,12 +490,15 @@ class _MockV5Core:
                 elif key == "key":
                     self._emit(self._key_table_frame(item))
                 else:
-                    post = CmdPost.TunableColumn if key == "tunable" else CmdPost.MonitorColumn
-                    self._emit(self._table_frame(item, post))
+                    self._emit(self._table_frame(item, d["id"]))
             if not d["q"] and d["pending"]:
                 d["pending"] = False
-                # 传完通知：仅 OK、无回显（对该 cmd 全部生效），触发上位机完整性对照
-                self.resp_q.append(build_response(d["cmd"], b"", RespStatus.ok))
+                if d["full"]:
+                    # 整表发完：回 [1][id]，只交代这一张表（与固件同形）
+                    self.resp_q.append(build_response(d["cmd"], bytes([1, d["id"]]), RespStatus.ok))
+                else:
+                    # 补发池空：裸 OK，触发上位机对进行中的表逐个对照
+                    self.resp_q.append(build_response(d["cmd"], b"", RespStatus.ok))
             break  # 一拍一张表
 
         # ④ 监控值：FAST 每拍；SLOW 按 8 相轮转（每项 80ms）

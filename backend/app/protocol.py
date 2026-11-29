@@ -25,7 +25,7 @@ class CmdPost(IntEnum):
     TunableColumn = 0  # 一项一帧
     MonitorColumn = 1  # 一项一帧
     CMDColumn = 2  # 一项一帧
-    KeyColumn = 3  # payload: [index][name_len][name]
+    NormalColumn = 3  # 一维名称表：[id][index][名称长度][名称]；id=0x03 按键，0xA0~0xDF 枚举码表
     MonitorValue = 4  # payload: [payloadlen][time 2B]([index][值])×N
     Response = 5  # payload: [L][原话cmd][status][附加段][原话payload]
 
@@ -37,15 +37,11 @@ class CmdPost(IntEnum):
     Pong = 0xFF
 
 class CmdGet(IntEnum):
-    """上位机 → 主控；目录请求与上行目录帧同号（0~3）"""
-
-    RequestTunable = 0
-    RequestMonitor = 1
-    RequestCommand = 2
-    RequestKeyColumn = 3  # payload: [len][index...]，len=0 全量
-    Subscribe = 4  # payload: [index][tag]
-    SetTunable = 5  # payload: [index][8B 定长值]
-    KeyEvent = 6  # [index][state]，1=按下 0=抬起；同电平重发按幂等忽略
+    """上位机 → 主控；目录请求统一成一个命令字，请求哪张表由 payload 里的 id 决定"""
+    RequestColumn = 0  # payload: [payloadlen][id][index...]；payloadlen=0 请求表清单
+    Subscribe = 1  # payload: [index][tag]
+    SetTunable = 2  # payload: [index][8B 定长值]
+    KeyEvent = 3  # [index][state]，1=按下 0=抬起；同电平重发按幂等忽略
     Ping = 0xFF
 
 # 所有上行协议命令的中文名（终端/告警显示用）
@@ -53,7 +49,7 @@ cmd_post_name_dict = {
     CmdPost.TunableColumn: "调参项目录",
     CmdPost.MonitorColumn: "监控项目录",
     CmdPost.CMDColumn: "动作命令目录",
-    CmdPost.KeyColumn: "按键目录",
+    CmdPost.NormalColumn: "名称目录",
     CmdPost.MonitorValue: "监控值",
     CmdPost.Response: "响应",
     CmdPost.Status: "连接状态",
@@ -128,7 +124,7 @@ class RespStatus(IntEnum):
     ok = 0x00           # OK（无 info 段）
     retry = 0x40         # 需补发·通用
     xor_error = 0x41     # 需补发·校验失败（回显字节可疑，仅作线索）
-    retry_info = 0x60    # 需补发·有 info（1B 池空余）
+    retry_info = 0x60    # 需补发·有 info（1B：本次已受理几项，少于请求数=池满）
     ok_info = 0x80       # OK + [1B len][变长 data] 通用容器
     reject = 0xC0        # 拒绝·通用
     index_error = 0xC1   # 拒绝·下标超表——该做的是刷目录
@@ -166,6 +162,8 @@ def decode_response(p: bytes) -> tuple[int, bytes, int, bytes] | None:
 # ---------- 值编解码 ----------
 def value_size(type_: int) -> int:
     """各类型在帧里占的字节数；str/other 不上报，返回 0（与 TS valueSize 一致）"""
+    if CONFIG.enum_type_min <= type_ <= CONFIG.enum_type_max:
+        return 1  # 自定义枚举码表段（与码表 id 同段）：存的是 label 下标
     match type_:
         case ValueType.UInt8 | ValueType.Int8 | ValueType.Bool | ValueType.OnOff:
             return 1
@@ -181,6 +179,8 @@ def value_size(type_: int) -> int:
 
 def decode_value(data: bytes, off: int, type_: int) -> Any:
     """按类型从小端字节流解码；调用方保证剩余字节足够。"""
+    if CONFIG.enum_type_min <= type_ <= CONFIG.enum_type_max:
+        return data[off]  # 枚举原始下标，标签由上层的码表翻
     match type_:
         case ValueType.UInt8:
             return data[off]
@@ -269,15 +269,16 @@ def pack_str(text: str, dst: bytearray, max_len: int = 255) -> None:
     dst.append(len(b))
     dst.extend(b)
 
-def build_column_frame(req_cmd: int, index: int, item) -> bytes:
+def build_column_frame(table_id: int, index: int, item) -> bytes:
     """按目录项重建上行目录帧，供 WS 回放（前端 FrameParser 按布局自己解长度）。"""
-    match req_cmd:
+    match table_id:
         case CmdPost.TunableColumn | CmdPost.MonitorColumn:
-            v = item.value
+            # 基础表 id 与上行目录帧命令字同号，table_id 本身就是 cmd
             payload = bytearray([index, item.type, item.tag])
             pack_str(item.name, payload)
             pack_str(item.unit, payload)
-            payload.extend(encode_value(item.type, v))
+            payload.extend(encode_value(item.type, item.value))
+            return build_frame(table_id, bytes(payload))
         case CmdPost.CMDColumn:
             content = bytearray([index, item.tag])
             pack_str(item.name, content)
@@ -290,11 +291,16 @@ def build_column_frame(req_cmd: int, index: int, item) -> bytes:
                     if value_size(f.type) == 0 or f.min is None or f.max is None:
                         break
                     content += encode_value(f.type, f.min) + encode_value(f.type, f.max)
-            payload = len(content).to_bytes(2, "little") + bytes(content)
+            return build_frame(CmdPost.CMDColumn, len(content).to_bytes(2, "little") + bytes(content))
         case _:
-            payload = bytearray([index])
-            pack_str(item.name, payload)
-    return build_frame(req_cmd, bytes(payload))
+            # 一维名称表：按键的表项是 KeyItem（有 .name），枚举码表的表项就是标签字符串
+            text = item.name if table_id == CmdPost.NormalColumn else item
+            if text is None:
+                return b""
+            payload = bytearray([table_id, index])
+            pack_str(text, payload)
+            return build_frame(CmdPost.NormalColumn, bytes(payload))
+
 
 def build_frontend_status(state: int) -> bytes:
     """A5 E0 <state:0~4>[L=0] XOR"""
@@ -372,16 +378,16 @@ class FrameParser:
     def __init__(self) -> None:
         self.state = self._RxState.WaitHead
         '''当前状态'''
-        
+
         self.cmd = 0
         '''当前命令字'''
 
         self.expect = -1
         '''本帧 payload 应有长度；-1 = 还没算出来'''
-        
+
         self.len = 0
         '''已收 payload 字节数'''
-        
+
         self.xor = 0 
         '''滚动校验，从 Cmd 起'''
 
@@ -456,15 +462,9 @@ class FrameParser:
                                     self.state = self._RxState.WaitHead
                                 else:
                                     self.expect = 1 + self.payload[0] # len 只算它后面那些字节，加上 len 自身才是总长
-                            case CmdPost.KeyColumn:
-                                # [index][name_len][name]：name_len 1~16，收够 2B 即可定长。
-                                # 必须在下面的 _table_frame_len 兜底之前判定——按键帧布局与调参/监控目录不同
-                                if self.len >= 2:
-                                    name_len = self.payload[1]
-                                    if name_len == 0 or name_len > 16:
-                                        self.state = self._RxState.WaitHead
-                                    else:
-                                        self.expect = 2 + name_len
+                            case CmdPost.NormalColumn:
+                                if self.len >= 3:
+                                    self.expect = 3 + self.payload[2]
                             case CmdPost.CMDColumn:
                                 total = self._cmd_table_frame_len(bytes(self.payload[: self.len]), self.len)
                                 if total >= 0:
@@ -614,35 +614,31 @@ class Proto:
             """按 index 取名字；index 不在表里就抛 KeyError。"""
             return self.table[index].name
 
-        def reset(self, cmd: int) -> None:
+        def reset(self, table_id: int) -> None:
             """重拉目录前清旧项；各表条目归属不同，清理方式跟着变。"""
-            match cmd:
-                case CmdGet.RequestMonitor:
+            match table_id:
+                case CmdPost.MonitorColumn:
                     for index, item in self.table.items():
                         item.reset(index)
-                case CmdGet.RequestCommand:
+                case CmdPost.CMDColumn:
                     self.table.clear_actions()
                 case _:
                     self.table.clear()
 
     class Registry(dict[int, CmdItem]):
-        """协议注册表（数据源）"""
+        """非目录的下行命令注册表"""
 
         def __init__(self, proto: "Proto") -> None:
             super().__init__({
-                CmdGet.RequestTunable: Proto.CmdColItem("请求调参目录", partial(proto.send_request_column, CmdGet.RequestTunable)),
-                CmdGet.RequestMonitor: Proto.CmdColItem("请求监控目录", partial(proto.send_request_column, CmdGet.RequestMonitor)),
-                CmdGet.RequestCommand: Proto.CmdColItem("请求命令目录", partial(proto.send_request_column, CmdGet.RequestCommand), table=self, start_index=CONFIG.cmd_action_min),
-                CmdGet.RequestKeyColumn: Proto.CmdColItem("请求按键目录", partial(proto.send_request_column, CmdGet.RequestKeyColumn)),
+                # 目录表容器挂在 RequestColumn 下：key=table_id，value=CmdColItem；
+                # 静态登记走 dict.__init__ 不经 __setitem__，不会被 clear_actions 清掉
+                CmdGet.RequestColumn: Proto.CmdColItem("目录请求", proto.send_request_column),
                 CmdGet.Subscribe: Proto.CmdItem("订阅监控项", proto.send_subscribe),
                 CmdGet.SetTunable: Proto.CmdItem("写调参项", proto.send_set_tunable),
                 CmdGet.KeyEvent: Proto.CmdItem("按键事件", proto.send_key_event),
                 CmdGet.Ping: Proto.CmdItem("心跳", proto.send_ping),
             })
-            self.by_type: dict[CmdType, set[int]] = {
-                CmdType.Column: {cmd for cmd, data in self.items() if data.type == CmdType.Column},
-                CmdType.Action: set(),  # 动作命令动态加入，由 __setitem__ 补
-            }
+            self.by_type: dict[CmdType, set[int]] = {CmdType.Action: set()}
 
         def __setitem__(self, cmd: int, data: "Proto.CmdItem") -> None:
             super().__setitem__(cmd, data)
@@ -754,9 +750,7 @@ class Proto:
 
         def claim(self, expected_s: float) -> str:
             """领权：生成会话 uuid、设到期时刻，并清掉上一段残留缓冲。"""
-            expired = False
             with self.lock:
-                expired = self._expire()
                 if self.session is not None:
                     raise RuntimeError("写权被另一个脚本占着。请等它超时或在上位机按停车。")
                 self.session = uuid.uuid4().hex[:12]
@@ -800,7 +794,6 @@ class Proto:
         self.device_name: str | None = None
 
         self.cmd_table = self.Registry(self)
-        '''命令表'''
         self.api = self.API()
         '''脚本写权会话（内含记录中枢 api.log）'''
 
@@ -843,9 +836,36 @@ class Proto:
         '''FastAPI 主事件循环'''
 
     # ---------- 下行发送口----------
-    def send_request_column(self, cmd: int, index: list[int]) -> None:
-        """请求一张目录表：index=[] 全量，非空=按表下标补发。"""
-        self.send_frame(build_frame(cmd, bytes([len(index)]) + bytes(index)))
+    def make_column(self, table_id: int) -> "Proto.CmdColItem":
+        """按 table_id 建一张目录表项；基础表与枚举表走同一条路径。
+
+        名字：基础表从 cmd_post_name_dict 取，枚举表按 id 生成（清单帧不带名字）。
+        命令表额外绑 cmd_table 作存储与 start_index 作下标基准，其余用默认空 dict。
+        """
+        name = cmd_post_name_dict.get(table_id, f"枚举码表 0x{table_id:02X}")
+        if table_id == CmdPost.CMDColumn:
+            return self.CmdColItem(name, self.send_request_column,
+                                   table=self.cmd_table, start_index=CONFIG.cmd_action_min)
+        return self.CmdColItem(name, self.send_request_column)
+
+    def column(self, table_id: int) -> "Proto.CmdColItem":
+        """取表项；表不在清单里时返回一次性空项（不入目录表容器，不占位）。
+
+        调用方只读 .table / .get_name 是安全的；不要往返回项的 table 里写——
+        订阅意图这类"先于目录"的写入走 _set_intent，那里单独处理。
+        """
+        col = self.cmd_table[CmdGet.RequestColumn].table.get(table_id)
+        return col if col is not None else self.make_column(table_id)
+
+    def send_request_column(self, id: int | None = None, index: list[int] | None = None) -> None:
+        """目录请求唯一入口：id 省略=请求全部表（固件回清单，后端展开逐表全量）；
+        index 省略=该表全发，给了 index=按表下标补发。"""
+        if id is None:
+            payload = bytes([0])
+        else:
+            idx = [] if index is None else index
+            payload = bytes([1 + len(idx), id]) + bytes(idx)
+        self.send_frame(build_frame(CmdGet.RequestColumn, payload))
 
     def send_subscribe(self, index: int, sub: bool, fast: bool) -> None:
         """订阅/退订：只带 SUB/FAST，下位机保留自己的 GETTER/KIND。"""
@@ -854,7 +874,7 @@ class Proto:
 
     def send_set_tunable(self, index: int, value: Any) -> None:
         """写调参：类型自查本实例调参目录，值固定 8B 定长。"""
-        item = self.cmd_table[CmdGet.RequestTunable].table[index]
+        item = self.column(CmdPost.TunableColumn).table[index]
         self.send_frame(build_frame(CmdGet.SetTunable, bytes([index]) + encode_value8(item.type, value)))
 
     def send_command(self, cmd_index: int, values: list[Any]) -> None:
@@ -910,25 +930,25 @@ class Proto:
     def _restore_subscriptions(self) -> None:
         """重连后按聚合意图补发订阅。"""
         with self._sub_lock:
-            for idx, c in self.cmd_table[CmdGet.RequestMonitor].table.items():
+            for idx, c in self.column(CmdPost.MonitorColumn).table.items():
                 sub, fast = c.aggregate()
                 if sub:
                     self.cmd_table[CmdGet.Subscribe].send(idx, True, fast)
 
     # ---------- 目录请求与回放 ---------
-    def _request_column(self, cmd: int) -> None:
-        """拉取目录"""
+    def _request_column(self, table_id: int) -> None:
+        """拉取一张目录表"""
         if not self.link_ready():
             return  # 未连接不发请求
-        data = self.cmd_table[cmd]
-        data.reset(cmd)
+        data = self.cmd_table[CmdGet.RequestColumn].table[table_id]
+        data.reset(table_id)
         data.expected_count = None
         data.resend_rounds = 0
         self.last_recv_column_at = time.monotonic()
-        data.send([])
+        data.send(table_id)
 
     # ---------- 目录完整性对照（OK 带总项数 → 缺项补发） ----------
-    def _check_table_complete(self, cmd: int) -> None:
+    def _check_table_complete(self, table_id: int) -> None:
         """目录传完通知到达时，用已登记的表内总项数和实收目录项对照，缺哪项补发哪项。
 
         expected 由整表请求的"收到即回"（status=0x80，info=1B 表项数）登记；
@@ -943,11 +963,11 @@ class Proto:
                            但"对照→补发→对照"外循环每轮都是新帧、总时长不设限，
                            必须单独数轮次防滚雪球
         """
-        data = self.cmd_table[cmd]
+        data = self.cmd_table[CmdGet.RequestColumn].table[table_id]
         count = data.expected_count
         if count is None:
             return  # 本轮表项数还没到
-        # 调用方（传完通知 / 断流看门狗）保证 cmd 是目录请求：坏了就该炸，不静默跳过
+        # 调用方（传完通知 / 断流看门狗）保证 table_id 是已登记的目录表：坏了就该炸，不静默跳过
         table = data.table
         base = data.start_index
         # 期望键集 = 下标基准起连续 count 个（命令目录按命令字，其余按表下标）
@@ -962,19 +982,43 @@ class Proto:
                 "%s 补发 %d 轮仍缺 %d 项（如 %s），放弃自动补发，请手动刷新目录",
                 data.name, CONFIG.table_resend_rounds, len(missing), sorted(missing)[:8],
             )
-            self._push_alert(cmd)
+            self._push_alert(table_id)
             return
         data.resend_rounds = rounds
         if len(missing) <= CONFIG.req_list_max:
             # 补发帧按表下标寻址（固件 req_idx 直接索引表），命令目录要减掉基准
-            data.send([k - base for k in missing])
+            data.send(table_id, [k - base for k in missing])
         else:
-            self._request_column(cmd)  # 全量重拉：清表重启
+            self._request_column(table_id)  # 全量重拉：清表重启
 
     def refresh_tables(self) -> None:
-        """清空四张目录表并重新请求"""
-        for cmd in self.cmd_table.by_type[CmdType.Column]:
-            self._request_column(cmd)
+        """重新发现并拉取全部目录：先问表清单，收到后逐表全量请求。
+
+        清单帧是唯一的“有几张表”的信息源——枚举表的数量与 type_id 由下位机决定，
+        上位机不硬编码任何一张表，只能先问再拉。
+        """
+        self._table_list_ok = False
+        self.last_recv_column_at = time.monotonic()
+        self.cmd_table[CmdGet.RequestColumn].send()
+
+    def _on_table_list(self, info: bytes) -> None:
+        """清单帧 info = [table_id][count] 成对：建/更新目录表项，再逐表发全量请求。"""
+        if len(info) % 2 != 0:
+            logger.warning("丢弃非法表清单：info 长度 %d 不是偶数", len(info))
+            return
+        self._table_list_ok = True
+        pending: list[int] = []
+        for i in range(0, len(info), 2):
+            table_id, count = info[i], info[i + 1]
+            if count == 0:
+                continue  # 空表：不建项、不发请求，不占位
+            if table_id not in self.cmd_table[CmdGet.RequestColumn].table:
+                # 清单里有的表（基础表与枚举码表）统一按 id 建项
+                self.cmd_table[CmdGet.RequestColumn].table[table_id] = self.make_column(table_id)
+            pending.append(table_id)
+        logger.info("表清单：%s", ", ".join(f"0x{t:02X}×{c}" for t, c in zip(info[0::2], info[1::2])))
+        for table_id in pending:
+            self._request_column(table_id)
 
     def stop(self) -> None:
         """停止本设备的下行写线程。顺序：先置标志 → 再唤醒 → 最后 join。
@@ -1023,8 +1067,8 @@ class Proto:
         with self._pending_lock:
             for data in self.cmd_table.values():
                 data.pending.clear()
-        for cmd in self.cmd_table.by_type[CmdType.Column]:
-            self.cmd_table[cmd].resend_rounds = None
+        for data in self.cmd_table[CmdGet.RequestColumn].table.values():
+            data.resend_rounds = None
         self.api.log.end()
         self.latest_mon_raw = None
         self.latest_mon_at = 0.0
@@ -1039,8 +1083,15 @@ class Proto:
         self.last_recv_at = time.monotonic()
         p = payload
         if cmd in (CmdPost.TunableColumn, CmdPost.MonitorColumn,
-                   CmdPost.CMDColumn, CmdPost.KeyColumn):
+                   CmdPost.CMDColumn, CmdPost.NormalColumn):
             self.last_recv_column_at = time.monotonic()
+        # 目录帧理论上只在清单之后到达；万一清单丢帧，按帧里的 id 补建表项再解析
+        # Tun/Mon/Cmd 的帧命令字就是表 id，NormalColumn 的表 id 在 payload[0]
+        guess_id = p[0] if cmd == CmdPost.NormalColumn and len(p) >= 3 else cmd
+        if guess_id in (CmdPost.TunableColumn, CmdPost.MonitorColumn, CmdPost.CMDColumn,
+                        CmdPost.NormalColumn) or CONFIG.enum_type_min <= guess_id <= CONFIG.enum_type_max:
+            if guess_id not in self.cmd_table[CmdGet.RequestColumn].table:
+                self.cmd_table[CmdGet.RequestColumn].table[guess_id] = self.make_column(guess_id)
 
         if cmd in (CmdPost.TunableColumn, CmdPost.MonitorColumn):
             # [index][type][tag][名长][名][单位长][单位][值]（布局见 FrameParser._table_frame_len）
@@ -1062,7 +1113,7 @@ class Proto:
             value = decode_value(p, value_at, type_) if value_size(type_) else 0
             if cmd == CmdPost.MonitorColumn:
                 # 订阅可能先于目录：占位项已在，这里补协议字段
-                c = self.cmd_table[CmdGet.RequestMonitor].table.setdefault(index, self.MonItem(str(index)))
+                c = self.cmd_table[CmdGet.RequestColumn].table[CmdPost.MonitorColumn].table.setdefault(index, self.MonItem(str(index)))
                 c.name = name
                 c.type = type_
                 c.tag = tag      # 目录帧报的是固件当前档位
@@ -1070,7 +1121,7 @@ class Proto:
                 c.value = value   # 目录初值
                 c.stamp = None    # 还没推送过
             else:
-                self.cmd_table[CmdGet.RequestTunable].table[index] = self.TunItem(
+                self.column(CmdPost.TunableColumn).table[index] = self.TunItem(
                     type=type_, tag=tag, name=name, unit=unit, value=value,
                 )
 
@@ -1118,16 +1169,24 @@ class Proto:
                 fields=fields,
             )
 
-        elif cmd == CmdPost.KeyColumn:
-            # [index][名长][名]：一项一帧，无内容长度前缀（布局见 protocol FrameParser）
-            if len(p) < 2:
+        elif cmd == CmdPost.NormalColumn:
+            # [id][index][名称长度][名称]，一项一帧。id=0x03 是按键表（index→名称），
+            # 0xA0~0xDF 是枚举码表（value→标签）；两者结构同构，只按 id 落到不同容器
+            if len(p) < 3:
                 return
-            index = p[0]
-            name_len = p[1]
-            if len(p) < 2 + name_len:
+            table_id = p[0]
+            index = p[1]
+            text_len = p[2]
+            if len(p) < 3 + text_len:
                 return
-            name = p[2 : 2 + name_len].decode("utf-8", errors="replace")
-            self.cmd_table[CmdGet.RequestKeyColumn].table[index] = self.KeyItem(name)
+            text = p[3 : 3 + text_len].decode("utf-8", errors="replace")
+            if table_id == CmdPost.NormalColumn:
+                self.cmd_table[CmdGet.RequestColumn].table[CmdPost.NormalColumn].table[index] = self.KeyItem(text)
+                return
+            data = self.cmd_table[CmdGet.RequestColumn].table.get(table_id)
+            if data is None:
+                return  # 清单还没到：这张表还不存在，等清单后重拉
+            data.table[index] = text
 
         elif cmd == CmdPost.MonitorValue:
             # [payloadlen][time 2B]([index][值])×N：类型查监控目录；
@@ -1149,7 +1208,7 @@ class Proto:
             off = 3
             while off < len(p):
                 idx = p[off]
-                c = self.cmd_table[CmdGet.RequestMonitor].table.get(idx)
+                c = self.column(CmdPost.MonitorColumn).table.get(idx)
                 if c is None or c.type is None:
                     break
                 type_ = c.type
@@ -1251,6 +1310,11 @@ class Proto:
         warn: str | None = None
         # 目录"传完通知"到达后做完整性对照：锁内只登记命令字，锁外才执行（要入队新帧）
         table_check: int | None = None
+        # 某张表全量发完 → 只对照它
+        pool_done = False
+        # 补发池空 → 对全部在拉取的表对照
+        # 表清单到达后的动作（建表 + 逐表请求）也要入队新帧，同样留到锁外
+        table_list: bytes | None = None
         with self._pending_lock:
             decoded = decode_response(p)
             if decoded is None:
@@ -1274,7 +1338,11 @@ class Proto:
                             key = hit[0]
                             entry = inner[hit[0]]
                 name = cmd_entry.name if cmd_entry is not None else "未登记"
-                is_column = echo_cmd in self.cmd_table.by_type[CmdType.Column]
+                # 目录请求统一成一个命令字：是哪张表看回显 payload 的第 2 字节（[payloadlen][id][...]）
+                col_id: int | None = None
+                if echo_cmd == CmdGet.RequestColumn and len(echo) >= 2:
+                    col_id = echo[1]
+                is_column = col_id is not None and col_id in self.cmd_table[CmdGet.RequestColumn].table
                 now = time.monotonic()
                 # status → 一句人话，一次 match 分完：低5位只在 bit5=0 时才是 err 号；
                 # bit5=1 时是 info 长度-1，按大类给结论，info 由业务层按 cmd 消费
@@ -1309,12 +1377,21 @@ class Proto:
                     if echo_cmd == CmdGet.Subscribe and len(echo) >= 2:
                         self._settle_subscribe(echo[0], echo[1])
                     resend = None
-                    # 0x80 是通用容器、不限于目录：只有目录请求才把 info 当表项数登记
-                    if (status == RespStatus.ok_info and reason and is_column):
-                        self.cmd_table[echo_cmd].expected_count = reason[0]
-                    # 末批传完通知：0x00 且无回显，触发完整性对照
-                    if (status == RespStatus.ok and not echo and is_column):
-                        table_check = echo_cmd
+                    # 0x80 是通用容器、不限于目录：只有目录全量请求才把 info 当表项数登记
+                    if (status == RespStatus.ok_info and reason and is_column and echo[0] == 1):
+                        self.cmd_table[CmdGet.RequestColumn].table[col_id].expected_count = reason[0]
+                    # 表清单：payloadlen=0 的回执，info 是 [table_id][count] 对
+                    # （要建表并发新帧，锁外执行）
+                    if (status == RespStatus.ok_info and reason and echo_cmd == CmdGet.RequestColumn
+                            and echo == b"\x00"):
+                        table_list = bytes(reason)
+                    # 全量表发完：0x00 + 回显 [1][id]，只交代这一张表
+                    if (status == RespStatus.ok and is_column and echo[0] == 1):
+                        table_check = col_id
+                    # 补发池空：0x00、目录命令、无回显 —— 这一批补发全发完了。
+                    # 不带表 id：池是整体，一批可能跨表，所以对全部还在拉取的表做对照
+                    if (status == RespStatus.ok and echo_cmd == CmdGet.RequestColumn and not echo):
+                        pool_done = True
                 elif not echo and status == RespStatus.cmd_unknown:
                     # 查无此命令：否认整个命令字（不是某一条），整组摘掉，不做 payload 匹配
                     if inner is not None:
@@ -1344,10 +1421,10 @@ class Proto:
                     # 收到固件响应就是"活得"的证据：两个时钟一起重置，重试次数不设限
                     entry.next_retry_at = now + CONFIG.wait_response_timeout_s
                     entry.expire_at = now + CONFIG.response_deadline_s
-                    # 有 info 段的 1B 池空余只对目录请求有意义；别的 cmd 复用该 status 时不按空余调度
-                    if is_column and reason and echo and reason[0] < echo[0]:
-                        # 池里只放下标，空余不够装齐回显的下标：这次不重发，等池空出来由
-                        # _sweep_acks 在下一个静默窗口再试；记录已重置，不算超时
+                    # 有 info 段的 1B 已受理项数只对目录请求有意义；别的 cmd 复用该 status 时不按它调度
+                    if is_column and reason and echo and reason[0] < echo[0] - 1:
+                        # 池满、只收下了一部分：这次不重发，等池空出来由 _sweep_acks 在下一个
+                        # 静默窗口整段重发（固件按 (id,index) 去重，已受理的不会重复占位）
                         resend = None
                     else:
                         # 重发必须用完整原 payload：echo 是截断前缀，拿它组帧会缺尾部参数
@@ -1356,8 +1433,14 @@ class Proto:
             logger.warning(warn)
         if resend is not None:
             self.send_frame(resend, repeat=True)
+        if table_list is not None:
+            self._on_table_list(table_list)
         if table_check is not None:
             self._check_table_complete(table_check)
+        if pool_done:
+            for table_id, data in self.cmd_table[CmdGet.RequestColumn].table.items():
+                if data.is_pulling():
+                    self._check_table_complete(table_id)
         if need_alert:
             self._push_alert(echo_cmd)
 
@@ -1424,9 +1507,13 @@ class Proto:
         if now - self.last_recv_column_at < CONFIG.wait_response_timeout_s:
             return
         self.last_recv_column_at = now
-        for cmd in self.cmd_table.by_type[CmdType.Column]:
-            if self.cmd_table[cmd].is_pulling():
-                self._check_table_complete(cmd)
+        if not self._table_list_ok:
+            # 清单没回来：后面一张表都拉不动，重发清单（相当于这一阶段的"拉目录心跳"）
+            self.cmd_table[CmdGet.RequestColumn].send()
+            return
+        for table_id, data in self.cmd_table[CmdGet.RequestColumn].table.items():
+            if data.is_pulling():
+                self._check_table_complete(table_id)
 
     def _tx_loop(self) -> None:
         """唯一的下行出队线程：把队列取空，合并成一个批次交给桥。"""
@@ -1485,7 +1572,7 @@ class Proto:
         """
         source = f"frontend:{conn_id}"
         with self._sub_lock:
-            for idx, c in list(self.cmd_table[CmdGet.RequestMonitor].table.items()):
+            for idx, c in list(self.column(CmdPost.MonitorColumn).table.items()):
                 if c.has_intent(source):
                     self._set_intent(idx, source, None)
 
@@ -1496,7 +1583,7 @@ class Proto:
         脚本正常跑完时用它把带宽还给上位机。
         """
         with self._sub_lock:
-            for idx, c in list(self.cmd_table[CmdGet.RequestMonitor].table.items()):
+            for idx, c in list(self.column(CmdPost.MonitorColumn).table.items()):
                 if c.has_intent("script"):
                     self._set_intent(idx, "script", None)
 
@@ -1510,14 +1597,19 @@ class Proto:
 
         调用方必须持 _sub_lock（这里不再加锁，threading.Lock 不可重入）。
         """
-        c = self.cmd_table[CmdGet.RequestMonitor].table.setdefault(idx, self.MonItem(str(idx)))
+        # 订阅可能早于清单：lazy 建空监控表让意图有地方寄存；清单到达后 reset 保留 tagdict
+        col = self.cmd_table[CmdGet.RequestColumn].table.get(CmdPost.MonitorColumn)
+        if col is None:
+            col = self.make_column(CmdPost.MonitorColumn)
+            self.cmd_table[CmdGet.RequestColumn].table[CmdPost.MonitorColumn] = col
+        c = col.table.setdefault(idx, self.MonItem(str(idx)))
         after = c.set_intent(source, want)
         if after is not None:
             self.cmd_table[CmdGet.Subscribe].send(idx, after[0], after[1])
 
     def _settle_subscribe(self, idx: int, tag: int | None) -> None:
         """订阅回执：tag 非 None=OK，把 SUB/FAST 合进 item.tag；None=拒绝/放弃，无事可做。"""
-        c = self.cmd_table[CmdGet.RequestMonitor].table.get(idx)
+        c = self.column(CmdPost.MonitorColumn).table.get(idx)
         if c is None or tag is None:
             return
         c.merge_tag(tag)
@@ -1544,22 +1636,25 @@ class Proto:
             return
 
         # 2) 目录请求 → 按目录项现场重建上行帧回放（N 个页面要目录，下位机只答一轮 burst）
-        if cmd in self.cmd_table.by_type[CmdType.Column]:
-            table = self.cmd_table[cmd].table
+        #    帧: A5 | 00 | payloadlen | id | index... | XOR；payloadlen=0 是清单请求，走 4) 透传
+        if cmd == CmdGet.RequestColumn and len(data) >= 4 and data[2] >= 1:
+            table_id = data[3]
+            col = self.cmd_table[CmdGet.RequestColumn].table.get(table_id)
+            if col is None:
+                return  # 清单还没到，这张表还不存在
             # list() 快照：本方法跑在事件循环线程，而 rx 线程正在目录 burst 里插 key，
             # 直接迭代/排序会撞上 "dictionary changed size during iteration"（R1）。
             # 命令目录只回放动作命令，静态登记不是目录项。
-            if cmd == CmdGet.RequestCommand:
-                entries = []
-                for action_cmd in list(self.cmd_table.by_type[CmdType.Action]):
-                    entries.append((action_cmd, self.cmd_table[action_cmd]))
+            if table_id == CmdPost.CMDColumn:
+                entries = [(action_cmd, self.cmd_table[action_cmd])
+                           for action_cmd in list(self.cmd_table.by_type[CmdType.Action])]
             else:
-                entries = list(table.items())
+                entries = list(col.table.items())
             frames = []
             for k, e in entries:
                 if isinstance(e, self.MonItem) and e.type is None:
                     continue  # 目录还没到，没有可回放的项
-                frames.append(build_column_frame(cmd, k, e))
+                frames.append(build_column_frame(table_id, k, e))
             if frames:
                 try:
                     loop = self._loop
@@ -1571,14 +1666,7 @@ class Proto:
             else:
                 # 表空了（还没拉过）：真去拉一次。
                 # 下位机应答的 burst 会广播到达所有客户端，不用单独回。
-                # 按键目录：已有在途 0x06（刚连上的自动重拉、或别的客户端刚触发）
-                # 时不再重复下发——连调的第二次 fetchKeys() 等这一轮 burst 即可，
-                # 0x06 帧是广播，后到的一方照样收到。
-                if cmd == CmdGet.RequestKeyColumn:
-                    with self._pending_lock:
-                        if self.cmd_table[cmd].pending:
-                            return
-                self._request_column(cmd)
+                self._request_column(table_id)
             return
 
         # 3) Subscribe → 聚合处理（防多页面互相退订）

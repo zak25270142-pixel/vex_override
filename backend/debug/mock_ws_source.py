@@ -41,11 +41,44 @@ RECONNECT_S = 1.0
 '''连不上后端时的重试间隔'''
 
 
-def _decode(msg: bytes) -> tuple[int, bytes] | None:
-    """一条 WS 消息 → (cmd, payload)；只认单帧，格式不对就丢。"""
-    if len(msg) < MIN_FRAME_LEN or msg[0] != CONFIG.frame_head:
-        return None
-    return msg[1], msg[2:-1]
+_DOWN_LEN = {
+    0xFF: 3,  # Ping：无 payload
+    0x01: 5,  # 订阅 [index][tag]
+    0x02: 12,  # 写参 [index][8B 定长值]
+    0x03: 5,  # 按键事件 [index][state]
+}
+'''下行定长帧：命令字 → 整帧字节数（含帧头与校验）'''
+
+
+def decode(msg: bytes) -> list[tuple[int, bytes]]:
+    """一条 WS 消息 → [(cmd, payload)]：后端会把多帧塞进一条消息，必须按帧头扫。
+
+    长度规则：目录请求（0x00）是 [payloadlen][id][index...]，整帧 4+payloadlen；
+    其余按 _DOWN_LEN 定长；不认识的命令字回找下一个帧头，不猜长度。
+    """
+    out: list[tuple[int, bytes]] = []
+    i = 0
+    while i < len(msg):
+        if msg[i] != CONFIG.frame_head:
+            i += 1
+            continue
+        if i + 2 > len(msg):
+            break
+        cmd = msg[i + 1]
+        if cmd == 0x00:
+            if i + 3 > len(msg):
+                break
+            need = 4 + msg[i + 2]
+        elif cmd in _DOWN_LEN:
+            need = _DOWN_LEN[cmd]
+        else:
+            i += 1
+            continue
+        if i + need > len(msg):
+            break
+        out.append((cmd, msg[i + 2 : i + need - 1]))
+        i += need
+    return out
 
 
 def serve(ws, deadline: float | None) -> None:
@@ -58,9 +91,8 @@ def serve(ws, deadline: float | None) -> None:
         except TimeoutError:
             msg = None
         if msg is not None:
-            frame = _decode(msg)
-            if frame is not None:
-                core.receive(build_frame(frame[0], frame[1]))
+            for cmd, payload in decode(msg):
+                core.receive(build_frame(cmd, payload))
         now = time.monotonic()
         if now >= next_tick:
             core.tick()

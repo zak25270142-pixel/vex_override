@@ -29,7 +29,7 @@ from pydantic import BaseModel, Field
 
 from .config import CONFIG
 from .transport_bridge import TransportBridge
-from .protocol import CmdGet, CmdType, Proto
+from .protocol import CmdGet, CmdPost, CmdType, Proto
 from . import service
 
 logging.basicConfig(
@@ -153,7 +153,7 @@ class KeyBody(BaseModel):
     state: int  # 1=按下 0=抬起
 
 
-class ScriptClaimBody(BaseModel):
+class ScriptRequest(BaseModel):
     """/api/script/claim 与 /api/script/release 请求体：认领/归还写权会话。"""
     expected_s: float = 180.0   # 预期运行时长；到期 ×1.2 自动退权（领权时刻起算）
     session: str | None = None  # release 时带服务端发的 uuid
@@ -208,19 +208,15 @@ def api_status_device(proto_id: str):
 
 @app.get("/api/status/{proto_id}/columns")
 def api_status_device_columns(proto_id: str):
-    """单设备四张目录表的完整性。"""
+    """单设备全部目录表（含枚举码表）的完整性。"""
     p = _proto_or_404(proto_id)
     column = {}
-    for cmd in p.cmd_table.by_type[CmdType.Column]:
-        table = p.cmd_table[cmd].table
-        expected = p.cmd_table[cmd].expected_count
-        if cmd == CmdGet.RequestMonitor:
-            received = sum(1 for c in table.values() if c.type is not None)
-        elif cmd == CmdGet.RequestCommand:
-            received = len(p.cmd_table.by_type[CmdType.Action])
-        else:
-            received = len(table)
-        column[cmd] = [
+    for table_id, data in p.cmd_table[CmdGet.RequestColumn].table.items():
+        received = len(p.cmd_table.by_type[CmdType.Action]) if table_id == CmdPost.CMDColumn else len(data.table)
+        if table_id == CmdPost.MonitorColumn:
+            received = sum(1 for c in data.table.values() if c.type is not None)
+        expected = data.expected_count
+        column[table_id] = [
             expected is not None and received == expected,
             f"{received}/{expected if expected is not None else '?'}",
         ]
@@ -230,8 +226,8 @@ def api_status_device_columns(proto_id: str):
     )
     return {
         "column": column,
-        "monitor_count": sum(1 for c in p.cmd_table[CmdGet.RequestMonitor].table.values() if c.type is not None),
-        "tunable_count": len(p.cmd_table[CmdGet.RequestTunable].table),
+        "monitor_count": sum(1 for c in p.column(CmdPost.MonitorColumn).table.values() if c.type is not None),
+        "tunable_count": len(p.column(CmdPost.TunableColumn).table),
         "cmd_count": len(p.cmd_table.by_type[CmdType.Action]),
         "stop_cmd": stop_cmd,
     }
@@ -350,7 +346,7 @@ def api_abort_clear(p: Proto = Depends(require_write)):
 
 
 @app.post("/api/script/claim")
-def api_script_claim(body: ScriptClaimBody, device: str | None = Query(None)) -> dict:
+def api_script_claim(body: ScriptRequest, device: str | None = Query(None)) -> dict:
     """领写权：服务端发会话 uuid，预期时长到期 ×1.2 自动退权。
 
     第二个脚本在 connect 阶段就被挡回去（不会跑一半才发现命令发不出去）。
@@ -364,7 +360,7 @@ def api_script_claim(body: ScriptClaimBody, device: str | None = Query(None)) ->
 
 
 @app.post("/api/script/release")
-def api_script_release(body: ScriptClaimBody, device: str | None = Query(None)):
+def api_script_release(body: ScriptRequest, device: str | None = Query(None)):
     """还写权（脚本收尾时调）。不是自己的会话就静默无事。"""
     _proto_or_404(device).api.release(body.session)
     return {}
@@ -392,7 +388,7 @@ def api_cmd(body: CmdBody, p: Proto = Depends(require_write)):
 
 @app.post("/api/key")
 def api_key(body: KeyBody, p: Proto = Depends(require_write)):
-    """虚拟按键：给按键目录里的一项发一条下行 0x05 事件。
+    """虚拟按键：给按键目录里的一项发一条下行 0x03 事件。
 
     body: KeyBody（index_or_name + state=1按下/0抬起）
     返回: {}；按键不存在 → 404；state 非 0/1 → 400；abort 中 → 409
@@ -517,7 +513,7 @@ def api_values(device: str | None = Query(None)):
     """
     out = []
     # list() 快照：本路由在线程池里跑，rx 线程 100Hz 整体替换目录项的 value（R1）
-    for idx, c in list(_proto_or_404(device).cmd_table[CmdGet.RequestMonitor].table.items()):
+    for idx, c in list(_proto_or_404(device).column(CmdPost.MonitorColumn).table.items()):
         if c.type is None:
             continue           # 目录还没到，没名字/单位可报
         out.append({

@@ -41,7 +41,7 @@
 
     <!-- 电脑端：一行一个事件，键盘绑定与鼠标点击并存 -->
     <div v-else-if="variant === 'desktop'" class="klist">
-      <!-- 按键表项：数据来自 0x06 按键目录 -->
+      <!-- 按键表项：数据来自 0x03 按键目录 -->
       <div
         v-for="it in keyRows"
         :key="`key-${it.index}`"
@@ -351,7 +351,7 @@ const props = withDefaults(defineProps<{ variant?: 'desktop' | 'mobile' | 'quick
 })
 
 const keyboardEnabled = keyInput.keyboardEnabled
-/** 按键表项（0x06 目录）与停车命令（cmd 目录）各一份，渲染时分开循环，不合并成一个带类型字段的数组 */
+/** 按键表项（0x03 目录）与停车命令（cmd 目录）各一份，渲染时分开循环，不合并成一个带类型字段的数组 */
 const keyRows = computed(() => Object.values(keyMap).sort((a, b) => a.index - b.index))
 const cmdRows = computed(() => stopCmds.value)
 /** 按键目录完整性（后端 key 表）：项数与缺失状态；无数据时不显示 */
@@ -434,7 +434,7 @@ function onToggle(e: Event): void {
  * 进入录入中：只采集不触发。
  * document 捕获阶段挂两个监听，三个出口互斥：
  *   1) 在本行以外 pointerdown → 取消；2) 按下主键 → 绑定并退出；3) Esc → 取消。
- * 捕获阶段先用 stopPropagation 截住按键，window 上已启用的 keyInput 收不到，不会顺手发 0x05 或命令。
+ * 捕获阶段先用 stopPropagation 截住按键，window 上已启用的 keyInput 收不到，不会顺手发 0x03 或命令。
  * 录入不受「键盘输入已启用」开关影响。
  */
 function startCapture(index: number): void {

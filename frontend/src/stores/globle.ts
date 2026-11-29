@@ -11,7 +11,6 @@ import {
   FRAME_HEAD_DEFAULT,
   MAX_PAYLOAD_CAP,
   MAX_PAYLOAD_MIN,
-  RIGHT_WIDTH_DEFAULT,
   RIGHT_WIDTH_MAX,
   RIGHT_WIDTH_MIN,
 } from '@/services/persist'
@@ -21,13 +20,12 @@ import {
   cmdSpec,
   FrameParser,
   MonitorKind,
+  TableId,
   ValueType,
-  requestMonitor,
-  requestTunable,
   subscribe,
   setTunable,
-  requestCommand,
-  requestKeyColumn,
+  requestColumn,
+  enumTypeNames,
   commandSend,
   buildFrame,
   ping,
@@ -197,14 +195,23 @@ export function dismissAlert(id: number): void {
 
 /* ===== 回显命令字 → 带中文名的描述（诊断/toast 用，与后端 hub._cmd_label 同规则） ===== */
 const BUILTIN_CMD_NAMES: Record<number, string> = {
-  [CmdGet.RequestTunable]: '请求调参目录',
-  [CmdGet.RequestMonitor]: '请求监控目录',
-  [CmdGet.RequestCommand]: '请求命令目录',
-  [CmdGet.RequestKeyColumn]: '请求按键目录',
+  [CmdGet.RequestColumn]: '请求目录',
   [CmdGet.Subscribe]: '订阅监控项',
   [CmdGet.SetTunable]: '写调参项',
   [CmdGet.KeyEvent]: '按键事件',
   [CmdGet.Ping]: '心跳',
+}
+
+/** 目录请求统一成一个命令字，具体哪张表看回显 payload 的第 2 字节（[payloadlen][id]） */
+const TABLE_NAMES: Record<number, string> = {
+  [TableId.Tunable]: '调参目录',
+  [TableId.Monitor]: '监控目录',
+  [TableId.Command]: '命令目录',
+  [TableId.Key]: '按键目录',
+}
+function tableLabel(id: number): string {
+  if (id >= TableId.EnumBase && id <= TableId.EnumLast) return `枚举码表 0x${id.toString(16).padStart(2, '0')}`
+  return TABLE_NAMES[id] ?? `表 0x${id.toString(16).padStart(2, '0')}`
 }
 
 /** 动作命令名查命令表；SetTunable/Subscribe 的回显首字节是 index，反查参数表项名 */
@@ -216,6 +223,9 @@ function cmdLabel(cmd: number, echo: Uint8Array): string {
   if (cmd === CmdGet.Subscribe && echo.length > 0) {
     const item = monitorMap[echo[0]!]
     if (item) return `订阅监控项「${item.name}」`
+  }
+  if (cmd === CmdGet.RequestColumn && echo.length >= 2) {
+    return `请求${tableLabel(echo[1]!)}`
   }
   const c = commandMap[cmd]
   if (c) return `动作命令「${c.name}」`
@@ -346,6 +356,9 @@ export function monitorName(index: number): string {
 export const commandMap = reactive<Record<number, CmdColumnItem>>({})
 /** 按键目录（key=按键表 index）。S1 只做存储，按键配置 UI 留到 S2 */
 export const keyMap = reactive<Record<number, KeyColumnItem>>({})
+/** 枚举码表（key=type_id 0xA0~0xDF，value=值→中文标签）。显示层翻译用 */
+const enumRequested = new Set<number>() // 本会话已拉过标签的 type_id，防重复请求
+export const enumMap = reactive<Record<number, Map<number, string>>>({})
 
 /* ===== 目录完整性：前端自算，后端模式连上时从 GET /api/status/{device}/columns 取初值 =====
    键为 tunable/monitor/cmd/key。expected=下位机登记的总项数（null=还没收到过），
@@ -357,12 +370,12 @@ export const columnStatus = reactive<ColumnStats>({
   key: { expected: null, received: 0, complete: false },
 })
 
-/** 目录请求命令字 → 对外表名；Response OK 的 reason[0] 是本轮总项数。 */
-const COLUMN_BY_REQ: Record<number, ColumnTable> = {
-  [CmdGet.RequestTunable]: 'tunable',
-  [CmdGet.RequestMonitor]: 'monitor',
-  [CmdGet.RequestCommand]: 'cmd',
-  [CmdGet.RequestKeyColumn]: 'key',
+/** 目录 table_id → 对外表名；Response OK 的 reason[0] 是该表本轮总项数。 */
+const COLUMN_BY_TABLE: Record<number, ColumnTable> = {
+  [TableId.Tunable]: 'tunable',
+  [TableId.Monitor]: 'monitor',
+  [TableId.Command]: 'cmd',
+  [TableId.Key]: 'key',
 }
 
 /** 完整性不再由后端推：从透传的目录帧（4 张表长度）与 Response OK 自算。 */
@@ -483,7 +496,7 @@ export const rightTab = ref<RightTab>('command')
 export const rightCollapsed = ref(false)
 /** 右栏宽度占工作区比例（折叠不改它，展开时恢复上次值） */
 export const rightWidthPct = ref(loadPrefs().layout.rightWidthPct)
-export { RIGHT_WIDTH_DEFAULT, RIGHT_WIDTH_MAX, RIGHT_WIDTH_MIN }
+export { RIGHT_WIDTH_MAX, RIGHT_WIDTH_MIN }
 
 // 切主视图时落到合理默认标签。
 // 折叠状态不随切页重置——折叠条始终可见，用户自己决定何时展开
@@ -985,6 +998,12 @@ function handleEvent(e: RxEvent): void {
     if (e.table === 'tunable') {
       tunableMap[item.index] = item
     } else {
+      // 扩展枚举项（type 落在 0xA0~0xDF）：它的标签是独立一张码表，见到就拉一次，
+      // formatValue 靠 enumMap 把原始下标翻成中文
+      if (item.type >= 0xa0 && item.type <= 0xdf && !enumRequested.has(item.type)) {
+        enumRequested.add(item.type)
+        void sendFrame(requestColumn(item.type), '请求枚举码表')
+      }
       // 登记类型，收 MonitorValue 解帧时按此确定 value 宽度
       parser.setMonitorType(item.index, item.type)
       monitorMap[item.index] = item
@@ -1014,6 +1033,16 @@ function handleEvent(e: RxEvent): void {
     pushDiag('EVT', `按键目录 #${e.item.index} ${e.item.name}`)
     return
   }
+  if (e.kind === 'enumColumn') {
+    // 枚举总表（id=0xDF）：index=type_id-0xA0，值是类型名，不是某个 type 的 label
+    if (e.typeId === TableId.EnumLast) {
+      enumTypeNames[TableId.EnumBase + e.value] = e.label
+      return
+    }
+    // 枚举码表：一值一帧，按 (type_id, value) 幂等填；显示层翻译留到有真实枚举项时
+    ;(enumMap[e.typeId] ??= new Map()).set(e.value, e.label)
+    return
+  }
   if (e.kind === 'cmdColumn') {
     // 动作命令目录：一条命令一帧，按命令字存表，右侧面板据此渲染表单
     commandMap[e.item.index] = e.item
@@ -1035,7 +1064,9 @@ function handleEvent(e: RxEvent): void {
     const label = cmdLabel(e.echoCmd, e.echoPayload)
     if (getLow(e.status, 7) === 0) {
       pushDiag('ACK', `命令 ${label} 已确认`)
-      const t = COLUMN_BY_REQ[e.echoCmd]
+      const t = e.echoCmd === CmdGet.RequestColumn && e.echoPayload.length >= 2
+        ? COLUMN_BY_TABLE[e.echoPayload[1]!]
+        : undefined
       if (t && e.status === RespStatus.ok_info && e.reason.length > 0) columnStatus[t].expected = e.reason[0]!
       // SetTunable 统一走 Response：原话 payload 首字节是 index，据此结算本地"等待确认"
       if (e.echoCmd === CmdGet.SetTunable && e.echoPayload.length > 0) {
@@ -1153,10 +1184,7 @@ serialClient.onStatus = (state, message) => {
     if (!switchingAccess) {
       // 新一轮连接：允许按持久化意向重新补发订阅（connected 必定转发，不受重试去重影响）
       restoredSubs.clear()
-      void fetchTunable()
-      void fetchMonitor()
-      void fetchCommands()
-      void fetchKeys()
+      void fetchAllTables()
       // 后端模式：目录已在后端缓存，连上先拉一次 HTTP 初值把完整性补齐
       if (backendMode.value) {
         void fetchColumnStatus().then((d) => {
@@ -1375,20 +1403,6 @@ export async function setDemoMode(on: boolean): Promise<void> {
   savePrefs({ demo: on, backend: serialClient.isBackend })
 }
 
-/** 顶栏「后端」开关：切到 Python backend（地址按页面来源推导、设置页可覆盖），与演示互斥 */
-export async function setBackendMode(on: boolean): Promise<void> {
-  await withoutCatalogReset(async () => {
-    if (on && demoMode.value) await serialClient.setDemoMode(false)
-    await serialClient.setBackendMode(on)
-  })
-  backendMode.value = serialClient.isBackend
-  demoMode.value = serialClient.isDemo
-  connState.value = serialClient.state
-  savePrefs({ backend: serialClient.isBackend, demo: serialClient.isDemo })
-  if (on && autoConnect.value) autoLink()
-  else if (!on) stopDevicePolling()
-}
-
 /** 接入方式三选一，由 demoMode、backendMode 两个已持久化的布尔派生，不额外存第三份状态 */
 export type { AccessMode }
 export const accessMode = computed<AccessMode>(() =>
@@ -1445,62 +1459,31 @@ export function setAutoConnect(on: boolean): void {
 }
 
 /* ===== 动作：获取数据表 ===== */
-export async function fetchTunable(): Promise<void> {
+/** 一键刷新：清空并重新拉取四张目录表（调参/实参/命令/按键）。
+    连接成功后本来会自动拉，这里供导航栏「刷新」手动重拉；未连接直接提示。 */
+export async function refreshAll(): Promise<void> {
+  await fetchAllTables()
+}
+
+/** 一次请求所有目录表：payloadlen=0 让设备回清单 + 全表 burst（含 0xDF 枚举总表）。
+    四张基础表原本各自清表，这里集中做，避免重拉时散落多处。 */
+export async function fetchAllTables(): Promise<void> {
   if (!connected.value) {
-    statusText.value = '尚未连接，无法请求调参表'
+    statusText.value = '尚未连接，无法请求目录'
     return
   }
   for (const k of Object.keys(tunableMap)) delete tunableMap[Number(k)]
   clearPendingTunable()
-  selectedTunableIndex.value = null // 表都没了，右侧编辑卡片一并关闭
-  // 先上屏"请求已发出"，再走统一发帧出口（失败也会被捕获上屏）
-  statusText.value = '已发送调参表请求，等待主控回传…'
-  const ok = await sendFrame(requestTunable(), '请求调参表')
-  if (ok) paramTable.value = 'tunable'
-}
-
-export async function fetchMonitor(): Promise<void> {
-  if (!connected.value) {
-    statusText.value = '尚未连接，无法请求实参表'
-    return
-  }
+  selectedTunableIndex.value = null
   clearMonitorData()
-  selectedMonitorIndex.value = null // 表刷新，缩略卡一并关闭
-  statusText.value = '已发送实参表请求，等待主控回传…'
-  const ok = await sendFrame(requestMonitor(), '请求实参表')
-  if (ok) paramTable.value = 'monitor'
-}
-
-/* ===== 动作：动作命令表 ===== */
-export async function fetchCommands(): Promise<void> {
-  if (!connected.value) {
-    statusText.value = '尚未连接，无法请求命令表'
-    return
-  }
+  selectedMonitorIndex.value = null
   for (const k of Object.keys(commandMap)) delete commandMap[Number(k)]
-  statusText.value = '已发送命令表请求，等待主控回传…'
-  await sendFrame(requestCommand(), '请求命令表')
-}
-
-/* ===== 动作：按键目录 ===== */
-/** 拉取按键目录（S1 只存储，不做按键配置 UI） */
-export async function fetchKeys(): Promise<void> {
-  if (!connected.value) return
   for (const k of Object.keys(keyMap)) delete keyMap[Number(k)]
-  await sendFrame(requestKeyColumn(), '请求按键目录')
-}
-
-/** 一键刷新：清空并重新拉取四张目录表（调参/实参/命令/按键）。
-    连接成功后本来会自动拉，这里供导航栏「刷新」手动重拉；未连接直接提示。 */
-export async function refreshAll(): Promise<void> {
-  if (!connected.value) {
-    statusText.value = '尚未连接，无法刷新'
-    return
-  }
-  await fetchTunable()
-  await fetchMonitor()
-  await fetchCommands()
-  await fetchKeys()
+  for (const k of Object.keys(enumMap)) delete enumMap[Number(k)]
+  for (const k of Object.keys(enumTypeNames)) delete enumTypeNames[Number(k)]
+  enumRequested.clear()
+  statusText.value = '已发送全表请求，等待主控回传…'
+  await sendFrame(requestColumn(), '请求所有目录表')
 }
 
 /**
@@ -1580,6 +1563,10 @@ export async function setTunableValue(index: number, value: any): Promise<void> 
 /** 数值显示格式化：浮点固定 3 位小数（防位数跳动），整数原样，bool/onoff 显开关 */
 export function formatValue(item: ColumnItem, v: any): string {
   if (typeof v === 'string') return v // color: #RRGGBB
+  if (item.type >= 0xa0 && item.type <= 0xdf) {
+    // 自定义枚举：值就是码表下标；码表还没到时退回原始值，别显示空白
+    return enumMap[item.type]?.get(Number(v)) ?? String(v)
+  }
   if (item.type === ValueType.Bool || item.type === ValueType.OnOff) return v ? '开' : '关'
   if (item.type === ValueType.Float || item.type === ValueType.Double) {
     return Number(v).toFixed(3)
@@ -1590,6 +1577,10 @@ export function formatValue(item: ColumnItem, v: any): string {
 /** 迷你列表用的紧凑数值格式：4 位有效数字，极大/极自动用科学计数法 */
 export function formatValueCompact(item: ColumnItem, v: any): string {
   if (typeof v === 'string') return v
+  if (item.type >= 0xa0 && item.type <= 0xdf) {
+    // 自定义枚举：值就是码表下标；码表还没到时退回原始值，别显示空白
+    return enumMap[item.type]?.get(Number(v)) ?? String(v)
+  }
   if (item.type === ValueType.Bool || item.type === ValueType.OnOff) return v ? '开' : '关'
   if (typeof v !== 'number') return String(v)
   if (v === 0) return '0'

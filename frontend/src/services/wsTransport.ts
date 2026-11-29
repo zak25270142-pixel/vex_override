@@ -34,7 +34,7 @@ import type {
   TransportCallbacks,
 } from './transport'
 import { loadPrefs } from './persist'
-import { CmdGet, decodeFrontendFrame, FrontendState } from './protocol'
+import { CmdGet, TableId, decodeFrontendFrame, FrontendState } from './protocol'
 
 const CONNECT_TIMEOUT_MS = 5000
 
@@ -95,12 +95,12 @@ export async function postApi(path: string): Promise<void> {
   await fetch(`${apiBaseOf(currentWsUrl())}${path}${sep}device=${encodeURIComponent(deviceTarget)}`, { method: 'POST' })
 }
 
-/** /api/status/{id}/columns 的 column 键是目录请求命令字（JSON 里为字符串），值 [complete, "received/expected"] */
-const COLUMN_BY_CMD: Record<string, ColumnTable> = {
-  [CmdGet.RequestTunable]: 'tunable',
-  [CmdGet.RequestMonitor]: 'monitor',
-  [CmdGet.RequestCommand]: 'cmd',
-  [CmdGet.RequestKeyColumn]: 'key',
+/** /api/status/{id}/columns 的 column 键是 table_id（JSON 里为字符串），值 [complete, "received/expected"] */
+const COLUMN_BY_TABLE: Record<string, ColumnTable> = {
+  [TableId.Tunable]: 'tunable',
+  [TableId.Monitor]: 'monitor',
+  [TableId.Command]: 'cmd',
+  [TableId.Key]: 'key',
 }
 
 /** 连上后从 /api/status/{device}/columns 取一次目录完整性初值。
@@ -116,8 +116,8 @@ export async function fetchColumnStatus(): Promise<Partial<ColumnStats> | null> 
     const raw = data?.column
     if (!raw || typeof raw !== 'object') return null
     const result: Partial<ColumnStats> = {}
-    for (const [cmd, pair] of Object.entries(raw)) {
-      const table = COLUMN_BY_CMD[cmd]
+    for (const [tableId, pair] of Object.entries(raw)) {
+      const table = COLUMN_BY_TABLE[tableId]
       if (!table || !Array.isArray(pair) || typeof pair[1] !== 'string') continue
       const parts = pair[1].split('/')
       const received = Number(parts[0])

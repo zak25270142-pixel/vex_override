@@ -1,6 +1,7 @@
 #include "my_main.h"
 #include "timer.h"
 #include "LCD_menu.h"
+#include "columns_and_comm.h"
 #include "key_set.h"
 #include "ai_vision.h"
 #include "robot_and_control.h"

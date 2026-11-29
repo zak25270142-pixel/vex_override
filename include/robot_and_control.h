@@ -31,10 +31,6 @@ extern MyMotor lift_motor_list[4];
 // 开环命令（set_volt/set_spin/lift_volt）不建任务、不置标记，掉线不收。
 extern bool pc_took_control;
 
-// 本车动作命令总表（停止/转向/直行/局部移动）：构造USB_Comm时整张传入。
-extern const CMD_ITEM robot_cmds[];
-extern const uint8_t robot_cmd_count;
-
 extern void robot_init();
 
 #endif
