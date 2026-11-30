@@ -44,7 +44,7 @@ def main() -> None:
             print(f"[note] 速度环状态非 Stopped（左={st_l:g} 右={st_r:g}），"
                   f"说明上一次没收车；本脚本会自行接管，不影响结论")
         bl.sub(rpm_names + cur_names + pos_names)  # 登记要记录的项
-        rows = []
+        rows, bad = [], []
         for mid in range(6):
             name = "%s%d" % ("L" if mid < 3 else "R", mid % 3)
             bl.stop_move()
@@ -80,6 +80,8 @@ def main() -> None:
                 state = "DISCONNECT?"
             else:
                 state = "stall(ok)"
+            if state != "stall(ok)":
+                bad.append(name)
             rows.append({
                 "motor": name,
                 "vcmd": args.volt,

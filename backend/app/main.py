@@ -9,7 +9,7 @@ FastAPI 入口：
   · 下位机的原始字节只走 WS 二进制帧，前端 FrameParser 自己拆
     （0xE0~0xEF 段在传输层先截下来，不进 FrameParser）
   · Backend 自己的结论走 WS 二进制帧的前端帧段 0xE0~0xEF
-    （E0 连接状态 / E1 giveup / E2 曲线建议），不下发主控
+    （E1 giveup / E2 曲线建议），不下发主控；连接状态由 WS 自身与 HTTP /api/status 判断
   · /api/* 是 HTTP，只给 Python 脚本用，前端不调
 
 启动（先建虚拟环境并用它跑，见 README）：
@@ -101,7 +101,7 @@ def require_write(request: Request, device: str | None = Query(None)) -> Proto:
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket) -> None:
     """WS 端点：按设备 id 绑定该设备的 Proto；id 只能来自 /api/status。"""
-    await bridge.proto_for(ws.query_params["device"]).attach_frontend(ws)
+    await bridge.proto_for(ws.query_params["device"]).frontend.attach(ws)
 
 # ---------- 设备管理 ----------
 @app.delete("/api/devices/{proto_id}")
@@ -154,9 +154,9 @@ class KeyBody(BaseModel):
 
 
 class ScriptRequest(BaseModel):
-    """/api/script/claim 与 /api/script/release 请求体：认领/归还写权会话。"""
-    expected_s: float = 180.0   # 预期运行时长；到期 ×1.2 自动退权（领权时刻起算）
-    session: str | None = None  # release 时带服务端发的 uuid
+    """/api/script/{claim,release,renew} 请求体：认领 / 归还 / 续期写权会话。"""
+    expected_s: float = 180.0   # 预估总时长；到期 ×1.2 自动退权（claim/续期时刻起算）
+    session: str | None = None  # release/renew 时带服务端发的 uuid
 
 
 class PrintLogBody(BaseModel):
@@ -183,8 +183,8 @@ def api_status():
     return {"devices": [
         {
             "id": pid,
-            "name": p.device_name,
-            "status": p.status.name,
+            "name": p.store.device_name,
+            "status": p.life.status.name,
             "connected": bridge.connected_of(pid),
             "transport": bridge.link_of(pid),
             "peer": bridge.peer_of(pid),
@@ -198,10 +198,10 @@ def api_status_device(proto_id: str):
     """单设备运行态：链路连接 + 脚本控制信号。"""
     p = _proto_or_404(proto_id)
     return {
-        "status": p.status.name,
+        "status": p.life.status.name,
         "connected": p.link_ready(),
         "transport": p.bridge.link_of(p.proto_id),
-        "device_name": p.device_name,
+        "device_name": p.store.device_name,
         "abort": p.abort_event.is_set(),
     }
 
@@ -211,8 +211,8 @@ def api_status_device_columns(proto_id: str):
     """单设备全部目录表（含枚举码表）的完整性。"""
     p = _proto_or_404(proto_id)
     column = {}
-    for table_id, data in p.cmd_table[CmdGet.RequestColumn].table.items():
-        received = len(p.cmd_table.by_type[CmdType.Action]) if table_id == CmdPost.CMDColumn else len(data.table)
+    for table_id, data in p.store.columns.items():
+        received = len(p.store.by_type[CmdType.Action]) if table_id == CmdPost.CMDColumn else len(data.table)
         if table_id == CmdPost.MonitorColumn:
             received = sum(1 for c in data.table.values() if c.type is not None)
         expected = data.expected_count
@@ -221,14 +221,16 @@ def api_status_device_columns(proto_id: str):
             f"{received}/{expected if expected is not None else '?'}",
         ]
     stop_cmd = next(
-        (cmd for cmd in p.cmd_table.by_type[CmdType.Action] if p.cmd_table[cmd].type is CmdType.Stop),
+        (cmd for cmd in p.store.by_type[CmdType.Action] if p.store[cmd].type is CmdType.Stop),
         None,
     )
+    monitor = p.store.columns.get(CmdPost.MonitorColumn)
+    tunable = p.store.columns.get(CmdPost.TunableColumn)
     return {
         "column": column,
-        "monitor_count": sum(1 for c in p.column(CmdPost.MonitorColumn).table.values() if c.type is not None),
-        "tunable_count": len(p.column(CmdPost.TunableColumn).table),
-        "cmd_count": len(p.cmd_table.by_type[CmdType.Action]),
+        "monitor_count": sum(1 for c in monitor.table.values() if c.type is not None) if monitor else 0,
+        "tunable_count": len(tunable.table) if tunable else 0,
+        "cmd_count": len(p.store.by_type[CmdType.Action]),
         "stop_cmd": stop_cmd,
     }
 
@@ -363,6 +365,20 @@ def api_script_claim(body: ScriptRequest, device: str | None = Query(None)) -> d
 def api_script_release(body: ScriptRequest, device: str | None = Query(None)):
     """还写权（脚本收尾时调）。不是自己的会话就静默无事。"""
     _proto_or_404(device).api.release(body.session)
+    return {}
+
+
+@app.post("/api/script/renew")
+def api_script_renew(body: ScriptRequest, device: str | None = Query(None)) -> dict:
+    """续写权：跑得比预估久的脚本在到期前调这里，到期时刻从此刻再推 expected_s × 1.2。
+
+    只认当前持有者；已过期就是终局（要重新 claim，不能拿旧 uuid 复活）。
+    `script_api.BackendLink` 有后台线程按 expected_s 自动续，脚本一般不用手调。
+    """
+    try:
+        _proto_or_404(device).api.renew(body.session, body.expected_s)
+    except PermissionError as e:
+        raise HTTPException(409, str(e))
     return {}
 
 
@@ -512,8 +528,11 @@ def api_values(device: str | None = Query(None)):
     要判新鲜度请用 /api/value，它带 lag_ms（主判据）。
     """
     out = []
+    monitor = _proto_or_404(device).store.columns.get(CmdPost.MonitorColumn)
+    if monitor is None:
+        return out                 # 目录还没到
     # list() 快照：本路由在线程池里跑，rx 线程 100Hz 整体替换目录项的 value（R1）
-    for idx, c in list(_proto_or_404(device).column(CmdPost.MonitorColumn).table.items()):
+    for idx, c in list(monitor.table.items()):
         if c.type is None:
             continue           # 目录还没到，没名字/单位可报
         out.append({

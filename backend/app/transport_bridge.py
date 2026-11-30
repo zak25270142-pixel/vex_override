@@ -17,11 +17,10 @@ import threading
 import time
 from dataclasses import dataclass
 
-from websockets.exceptions import ConnectionClosed
 from websockets.sync.server import Server, ServerConnection, serve
 
 from .config import CONFIG
-from .protocol import CmdGet, CmdPost, FrameParser, Proto, Status, build_frame, decode_discovery
+from .protocol import CmdGet, CmdPost, Proto, Status, build_frame
 
 logger = logging.getLogger("vex.bridge")
 
@@ -59,7 +58,6 @@ class _LinkSession:
     dev: str = ""
     addr: tuple[str, int] | None = None
     conn: "ServerConnection | None" = None
-    parser: FrameParser | None = None
     locked: bool = False
     ping_sent: bool = False
     last_pong: float = 0.0
@@ -70,7 +68,6 @@ class _LinkSession:
     hb_thread: "threading.Thread | None" = None
 
     def __post_init__(self) -> None:
-        self.parser = FrameParser()
         self.stop = threading.Event()
         self.hb_stop = threading.Event()
 
@@ -123,7 +120,7 @@ class TransportBridge:
     def set_loop(self, loop) -> None:
         self._loop = loop
         for p in self.protos.values():
-            p.set_loop(loop)
+            p.life.set_loop(loop)
 
     # ---------- 对外状态 ----------
 
@@ -279,19 +276,21 @@ class TransportBridge:
                 proto = Proto(self)
                 proto.proto_id = proto_id
                 if self._loop is not None:
-                    proto.set_loop(self._loop)
-                proto.start()
+                    proto.life.set_loop(self._loop)
+                proto.life.start()
                 self.protos[proto_id] = proto
             s = _LinkSession(mode, proto_id, proto=proto, ser=ser, dev=dev, addr=addr, conn=conn)
             if name is not None:
                 s.name = name
-                proto.device_name = name
+                proto.store.device_name = name
             self.sessions[proto_id] = s
         s.locked = True
         s.last_pong = time.monotonic()
-        proto.last_recv_at = s.last_pong
-        proto._on_link_status(Status.connected)
-        proto._resync_link()
+        proto.store.last_recv_at = s.last_pong
+        # 先 resync 清掉旧在途，再对外宣告 connected：否则前端可能在清理前把帧
+        # 塞进队列，被紧随其后的 clear_frames 静默吞掉
+        proto.life.resync()
+        proto.life.on_link_status(Status.connected)
         self._start_heartbeat(s)
         logger.info("[发现] 登记设备 %s（%s）", proto_id, self._describe(s))
         return s
@@ -323,9 +322,8 @@ class TransportBridge:
         s.hb_stop.set()
         self._close_session(s)
         proto = s.proto
-        if proto is not None:
-            proto._on_link_status(Status.reconnecting)
-            proto.clean_runtime()
+        proto.life.on_link_status(Status.reconnecting)
+        proto.life.reset()
         logger.warning("[失联] %s：%s", s.proto_id, message)
 
     def remove_proto(self, proto_id: str) -> bool:
@@ -337,7 +335,7 @@ class TransportBridge:
             self._close_session(s)
         if proto is None:
             return False
-        proto.stop()
+        proto.life.stop()
         logger.info("[移除] 设备 %s（长时间未连接或手动删除）", proto_id)
         return True
 
@@ -349,7 +347,7 @@ class TransportBridge:
             with self._reg_lock:
                 doomed = [
                     pid for pid, p in self.protos.items()
-                    if now - p.last_recv_at > CONFIG.dead_proto_reap_s
+                    if now - p.store.last_recv_at > CONFIG.dead_proto_reap_s
                 ]
             for pid in doomed:
                 self.remove_proto(pid)
@@ -368,11 +366,7 @@ class TransportBridge:
             while not s.hb_stop.wait(CONFIG.heartbeat_gap_s):
                 if self.sessions.get(s.proto_id) is not s:
                     break
-                try:
-                    s.proto.send_ping()
-                except Exception as e:
-                    self._lost_session(s, f"心跳发送失败: {e}")
-                    break
+                s.proto.store.send_ping()  # 只入 FIFO 队列，不碰链路；写失败在 tx 线程里记日志
                 ref = s.last_pong if s.last_pong > 0 else started
                 if time.monotonic() - ref > timeout:
                     self._lost_session(s, "心跳超时，设备无响应")
@@ -568,8 +562,12 @@ class TransportBridge:
         return None
 
     def _on_discovery(self, payload: bytes, addr: tuple[str, int] | None) -> None:
-        """0xFE 登记帧：只更新地址 → 名字，不直接建会话（等 Pong 握手）。"""
-        parsed = decode_discovery(payload)
+        """0xFE 登记帧：更新地址→名字；握手早于名字帧时把会话与 Proto 一起迁到名字 id。
+
+        名字是设备的稳定标识，地址会随 DHCP 变。Pong 常早于 0xFE 到达，那时只能拿
+        地址当 id；这里补一次迁移，让后续重连与 HTTP 都按名字找，不用记 IP。
+        """
+        parsed = Proto.FrameParser.decode_discovery(payload)
         if parsed is None or addr is None:
             return
         clear, name = parsed
@@ -577,12 +575,29 @@ class TransportBridge:
             self._device_names.pop(addr, None)
             return
         self._device_names[addr] = name or ""
+        if not name:
+            return
         with self._reg_lock:
             s = next((x for x in self.sessions.values()
                       if x.mode == MODE_UDP and x.addr == addr), None)
-        if s is not None and s.proto is not None and name:
+            if s is None or s.proto is None:
+                return
             s.name = name
-            s.proto.device_name = name
+            s.proto.store.device_name = name
+            if s.proto_id == name:
+                return
+            # 名字已被别的会话占用（同一设备另一条链路）：保持地址 id，避免撞键
+            if any(x is not s and x.name == name for x in self.sessions.values()):
+                return
+            old_id = s.proto_id
+            # 先加新键再删旧键：迁移窗口内两个 id 都能取到，HTTP/WS 不会撞 404
+            self.sessions[name] = s
+            self.protos[name] = s.proto
+            self.sessions.pop(old_id, None)
+            self.protos.pop(old_id, None)
+            s.proto_id = name
+            s.proto.proto_id = name
+        logger.info("[登记] 会话 id %s → %s", old_id, name)
 
     # ---------- WS 发现 ----------
 
@@ -636,7 +651,7 @@ class TransportBridge:
                         continue
                     if isinstance(msg, bytes) and msg:
                         self._ingest(s, msg)
-        except (ConnectionClosed, Exception):
+        except Exception:
             pass
         finally:
             if s.proto is not None and self.sessions.get(s.proto_id) is s:
@@ -645,19 +660,15 @@ class TransportBridge:
     # ---------- 收发共享入口 ----------
 
     def _ingest(self, s: _LinkSession, chunk: bytes) -> None:
-        """一批字节：原样广播 + 喂该会话自己的解析器。"""
-        if s.proto is None:
-            return
-        s.proto.broadcast_bytes(chunk)
-        s.parser.feed(chunk, lambda cmd, payload: self._frame(s, cmd, payload))
+        """一批字节：原样广播 + 喂该设备的解析器。"""
+        s.proto.frontend.broadcast(chunk)
+        s.proto.parser.feed(chunk, lambda cmd, payload: self._frame(s, cmd, payload))
 
     def _frame(self, s: _LinkSession, cmd: int, payload: bytes) -> None:
         """会话解出一帧：更新 Pong 时刻，交给它的 Proto 解语义。"""
         if cmd == CmdPost.Pong:
             s.last_pong = time.monotonic()
-        if s.proto is None:
-            return
-        s.proto.last_recv_at = time.monotonic()
+        s.proto.store.last_recv_at = time.monotonic()
         try:
             s.proto._on_frame(cmd, payload)
         except Exception as e:

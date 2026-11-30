@@ -69,6 +69,7 @@ JSON 没有注释语法，每个字段“为什么是这个数”的推理写在
 | `max_items` | 4 | 每组最多几条建议曲线 | 脚本侧被拒 | 前端 4 通道 × 5 槽，每组留 1 槽空余 |
 | `log_pages` / `log_page_size` | 20 / 500 | 记录池个数 / 每池行数；总容量 = 两者相乘（现值 1 万拍，100Hz 下 100s） | 池用尽后丢新帧 | 按需建池，短段只占用到的池；宽表 50 列一池约 200KB |
 | `same_tick_ms` | 2.0 | 相差多少毫秒内算同一拍 | 拍被拆散或错并 | 固件 10ms 一拍，同帧共一个时间戳 |
+| `log_keep_s` | 180 | 写权失效（超时/停车/断链）后记录段再留多久（秒），到期自动清 | 调小→事后导出窗口变短；调大→旧段晚回收（容量固定，不涨内存） | 只服务导出；自愿 release 不排倒计时，下次 claim 立刻清 |
 | `pytest_dir` | pytest | 标定数据默认落盘目录（相对 backend/） | 数据落错目录 | — |
 | `min_gap_ms` | 2 | UDP 数据报最小发送间隔（ms） | 丢包变多（不报错） | 实测 448B 单包 2/3/5ms 丢 1.25%/2.75%/1.50% |
 | `batch_window_s` | 0.005 | 攒包窗口（秒） | 延迟 / 包数变化 | — |
@@ -111,7 +112,7 @@ JSON 没有注释语法，每个字段“为什么是这个数”的推理写在
 **留在代码里、不进 JSON 的一类**：
 
 协议语义契约：`CmdPost` / `CmdGet` 命令字、`MONITOR_TAG_*` / `CMD_TAG_*` /
-`RESP_*` 位域、`ValueType`、`Proto.Registry`（下行命令登记表）/ `cmd_post_name_dict`。改这些不是换个数，是换一套解析
+`RESP_*` 位域、`ValueType`、`Proto.Store`（下行数据层）/ `cmd_post_name_dict`。改这些不是换个数，是换一套解析
 逻辑——后端/前端的分支是硬编码的（`if cmd == CmdPost.MonitorValue`），放进 JSON
 只会造成“改个数字就能适配”的错觉。真要换协议就得三端一起改源码。
 
@@ -145,11 +146,11 @@ JSON 没有注释语法，每个字段“为什么是这个数”的推理写在
 - 启动顺序无所谓：后端先起会显示「WS 监听 … 等待设备接入」；假设备先起会每秒重连
 - 真车时不要启动 `debug/mock_ws_source.py`：它只是调试工具，不在后端运行路径上
 - 帧仍是 `A5 | Cmd | Payload | XOR` 二进制协议，装进 WS 二进制消息（协议零改动）
-- 假设备顶替真 V5：四张表（burst + OK 项数）、订阅后 100Hz/80ms 推送、调参回显、
+- 假设备顶替真 V5：四张主表 + 两张枚举码表（burst + OK 项数）、订阅后 100Hz/80ms 推送、调参回显、
   命令回执、80ms 心跳；「原地转向」永远返回 BUSY 拒绝，用来演示拒绝 toast；
   「设备备注」是 str 类型只读项（2026-10-25 协议行为）
 - 断线语义：杀掉假设备进程 → 后端 `connected=false`、status `reconnecting`，已收到的
-  目录缓存保留；重新拉起后回到探测态并重新被选中、清缓存并重拉四张表（订阅意图同步补发）
+  目录缓存保留；重新拉起后回到探测态并重新被选中、清缓存并重拉全部目录表（订阅意图同步补发）
 - 自测（内核级，不起服务）：`.\.venv\Scripts\python -m debug.test_mock_v5`
 
 
@@ -196,24 +197,23 @@ cd d:\work\vex\test1\backend
 ## 脚本
 
 ```python
-from app.script_api import VexScript
+from app.script_api import BackendLink
 
-v = VexScript()
-v.wait_connected(); v.wait_dirs()
-v.sub("x")                 # 登记要记录的项（顺带提升为高速推送）
-v.sub("yaw", "push", fast=True)   # 只订阅看值的项用 push
-v.start_log()              # 开始记录，以此刻为时间轴零点
-v.cmd("直行", 0.1)         # 参数个数以实车命令目录 fields 为准，必须全给
-v.sleep(1.0)               # 可被上位机停车打断
-v.end_log()
-v.print_log("pytest/run")        # path 是基名，默认出 run.csv
-v.stop()
+with BackendLink("http://127.0.0.1:8000", device) as bl:   # device 取 /api/status 里的 id
+    bl.sub("全局X")            # 登记要记录的项（顺带提升为高速推送）
+    bl.sub("航向", "push", fast=True)   # 只订阅看值的项用 push
+    bl.start_log()             # 开始记录，以此刻为时间轴零点
+    bl.cmd("直行", 0.1)        # 参数个数以实车命令目录 fields 为准，必须全给
+    bl.sleep(1.0)              # 可被上位机停车打断
+    bl.end_log()
+    bl.print_log("pytest/run")       # path 是基名，默认出 run.csv
 ```
 
 ### 写新脚本：最短能到 15 行
 
-便利设施：`with BackendLink() as bl`（退出自动收车收尾）、`bl.mon_dir`（后端拉取的实车
-监控表 `中文名 → index`）。**后端不认识任何命名约定**，脚本只认实车目录里的**中文名**
+便利设施：`with BackendLink(base, device) as bl`（构造即领写权/等连上/拉目录，退出自动收车收尾）、
+`bl.monitor_table` / `bl.tunable_table`（后端拉取的实车目录 `中文名 → index`，调参是
+`中文名 → (index, 当前值)`）。**后端不认识任何命名约定**，脚本只认实车目录里的**中文名**
 或 **index**；`L2 → 左2转速` 这类别名属脚本自己的约定，在脚本侧维护
 （`scripts/tools/motor_names.py` 是个可抄的样例）。分段记录惯例：每档一段
 `start_log → 设值 → 保持 → end_log`，一段就是一条独立曲线，段末 `calc(..., agg=...)` 取整段标量。
@@ -222,7 +222,7 @@ v.stop()
 import sys; sys.path.insert(0, r"backend")
 from scripts.tools.motor_names import motor_names     # 命名归脚本自己管
 from app.script_api import BackendLink
-with BackendLink() as bl:
+with BackendLink("http://127.0.0.1:8000", device) as bl:
     ids = motor_names("L0")        # {'vact':'左0实际电压','rpm':'左0转速','cur':'左0电流'}
     bl.sub(ids.values())           # 登记要记录的项
     rows = []
@@ -253,8 +253,9 @@ with BackendLink() as bl:
 ```python
 v.sub(["左0转速", "左0实际电压"])
 for volt in (0.5, 1.0, 1.5):
-    v.start_log()                                    # 每档一段独立记录
-    v.cmd("组开环电压", 0, volt, 0.0, 0.0)   # 组别 0=左组，后三个是该组逐台电压
+    v.start_log()                                     # 每档一段独立记录
+    # 组别 0=左组；后四个是该组逐台电压（本车 3 台，第 4 槽按命令目录补 0）
+    v.cmd("组开环电压", 0, volt, 0.0, 0.0, 0.0)
     v.sleep(0.4)
     v.end_log()
     print(volt, v.calc("左0转速", agg="mean")["value"])   # 本段均值（mean/sum 二选一）
@@ -290,14 +291,18 @@ v.print_log("pytest/run")                          # 导出 CSV（默认）
 第二个 `BackendLink()` 会直接失败，**不会**跑去跟前一个抢串口：
 
 ```
-RuntimeError: /api/script/claim -> 409: {"detail":"写权被另一个脚本占着。请先让它 release；或者在上位机按停车（会中止该脚本并释放写权）。"}
+RuntimeError: /api/script/claim -> 409: {"detail":"写权被另一个脚本占着。请等它超时或在上位机按停车。"}
 ```
 
-- **想接管正在跑的脚本**：先在上位机按停车（中止该脚本并释放写权），或让对方正常 release。
+- **想接管正在跑的脚本**：等它租约到期（券 60s，到期时刻按 ×1.2 算，72s），或在上位机按停车立即中止并释放。
   没有抢占开关——要接管就先用已有的「强行中止」链路，比"硬抢"直白
-- **写权归先占者**，直到它自己 release，或被停车中止时释放；**没有自动过期**
+- **写权有租约，不会永久占用**：`BackendLink` 每 48s 续一次（`_LEASE_S=60` × 0.8），到点没续即自动释放，
+  席位空出来给下一个脚本；过期不能复活，只能重新 claim
 - **不用管收尾**：脚本正常退出或 Ctrl+C 走 `with` 的 `__exit__` 都会 release；
-  就算崩了没 release，下一个脚本要么等它被停车中止，要么自己按一下停车
+  就算崩了没续期，72s 后权自己就没了，不用按停车
+- **记录段比写权多活 180s**（`config.json` 的 `log_keep_s`）：失权（超时 / 停车 / 断链）即封口、停止追加，
+  数据留 180s 供事后导出（`/api/log/print` 读路径不需要写权），到期自动清；正常 release 的段
+  不排倒计时，留到下次 claim。claim 一律清空上一段
 - 这套约束只覆盖**写路径**（`/api/sub`、`/api/cmd`、`/api/tunable`、`/api/log/start|end`、
   `/api/abort/clear`）；读路径（`status`/`column`/`value`/`print`/`calc`）随便看
 - 前端完全走 WS，只用一个 `/api/connect`，所以这套互斥误伤不到上位机
@@ -354,26 +359,26 @@ RuntimeError: /api/script/claim -> 409: {"detail":"写权被另一个脚本占�
 
 | kind   | 当前值           | 历史记录 | 用途                                             |
 | ------ | ---------------- | -------- | ------------------------------------------------ |
-| `push` | ✅ 实时更新      | ❌       | **只留当前值不留历史**：看门狗读 x/y/yaw，砍带宽 |
+| `push` | ✅ 实时更新      | ❌       | **只留当前值不留历史**：看门狗读 全局X/全局Y/航向，砍带宽 |
 | `log`  | ✅（自动提高速） | ✅       | start/end_log 出波形；取消登记不关推送           |
 | `both` | ✅               | ✅       | 边看门狗边记录                                   |
 
 ## 读当前值（看门狗）
 
 ```python
-v.read("x")                  # 直接拿数值，index 或中文名均可：v.read(5)
-v.read("x", "y", "yaw")     # 多项一次请求 → {"x":.., "y":.., "yaw":..}
-v.read_item("x")            # 完整信息：index/name/value/unit/lag_ms
-                             # 看门狗主判 lag_ms：None 或 >300ms 即视为旧值
+v.read("全局X")                       # 直接拿数值，index 或中文名均可：v.read(5)
+v.read("全局X", "全局Y", "航向")        # 多项一次请求 → {"全局X":.., "全局Y":.., "航向":..}
+v.read_item("全局X")                   # 完整信息：index/name/value/unit/lag_ms
+                                      # 看门狗主判 lag_ms：None 或 >300ms 即视为旧值
 ```
 
 典型看门狗（30ms 周期）：
 
 ```python
-v.sub("x", "push", fast=True)
+v.sub("全局X", "push", fast=True)
 while ...:
-    lag = v.read_item("x")["lag_ms"]
-    if abs(v.read("x")) > 0.25 or lag is None or lag > 300:
+    lag = v.read_item("全局X")["lag_ms"]
+    if abs(v.read("全局X")) > 0.25 or lag is None or lag > 300:
         v.stop()
     time.sleep(0.03)
 ```
@@ -383,6 +388,6 @@ while ...:
 - STOPALL（`/api/stop`、上位机 STOPALL 键）：置 abort + 清发送队列与待确认表 + 停脚本记录会话，回到刚连完的干净状态；再下发所有 `SPEC=Stop` 命令字——下位机没登记时退化成只停脚本。脚本侧单项停车 `v.stop()` 只发指定那一条、走 FIFO 排队、不置 abort
 - `cmd` 参数个数必须与命令目录完全一致，少参/多参都会 400；目录里带取值范围的字段（tag bit7）还会校验上下限，越界同样 400
 - 心跳与重连：后端 80ms 一发 Ping；下位机 300ms 收不到 Ping 会停推监控（link_ok，communication.h LINK_PATROL_TICKS=30）。串口 / WS 超过 0.3s 收不到 Pong 判掉线并自动重连（重连后自动重拉目录、补发订阅）；WiFi/UDP 的 Pong 超时放宽到 2.0s，且 UDP 本身只清 peer 回发现态、不报 reconnecting，由选路仲裁层补报并回三探测。掉线后先按上次对端定向重试 250ms×6（预算 1.5s），用尽后转轮询（串口逐口 120ms、UDP 等广播 1.2s）；默认只开 config.json 识别依据命中的口（VEX VID 0x2888），其余串口一律不抢占；接普通设备改识别依据，填了 `serial_port` 时只开这个口、跳过其余条件
-- 目录缓存：连上后自动拉四张表并按 index 缓存原始帧，多客户端重复请求不打车；怀疑缓存过期/半表时 `POST /api/columns/refresh` 强制刷新（或脚本里 `v.refresh_tables()`）
+- 目录缓存：连上后自动拉全部目录表并按 index 缓存原始帧，多客户端重复请求不打车；怀疑缓存过期/半表时 `POST /api/columns/refresh` 强制刷新（或脚本里 `v.refresh_tables()`）
 - 脚本退出：曾 `sub("push"/"both")` 的项应显式 `unsub`，或 finally 里 `v.clear_script_subs()` 一键清掉 script 侧订阅意图
 - 不内置看门狗，按测试场景自行在脚本里超时 `v.stop()`

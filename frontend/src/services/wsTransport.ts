@@ -10,8 +10,8 @@
  * 数据约定：
  *   - 后端 → 浏览器：一律 ArrayBuffer。下位机原帧进 FrameParser（store 零改动）；
  *                   前端帧段 0xE0~0xEF 是后端自己造的独立帧，按 Cmd 先截下来：
- *                   E0 连接状态 / E1 giveup 结论 / E2 脚本曲线建议（见 protocol.decodeFrontendFrame）。
- *                   目录完整性不再推，前端从透传的目录帧与 Response 自算。
+ *                   E1 giveup 结论 / E2 脚本曲线建议（见 protocol.decodeFrontendFrame）。
+ *                   连接状态由 WS 自身与 HTTP /api/status 判断；目录完整性前端从透传帧与 Response 自算。
  *   - 浏览器 → 后端：ArrayBuffer 原样协议帧
  *
  * OPEN 之前发出的帧进入待发队列，连接一建立按序 flush，避免「连接中点击/自动拉表」丢命令。
@@ -26,7 +26,6 @@ export function setDeviceTarget(id: string | null): void {
 }
 
 import type {
-  ConnState,
   ColumnStats,
   ColumnTable,
   PortProbe,
@@ -34,7 +33,7 @@ import type {
   TransportCallbacks,
 } from './transport'
 import { loadPrefs } from './persist'
-import { CmdGet, TableId, decodeFrontendFrame, FrontendState } from './protocol'
+import { CmdGet, TableId, decodeFrontendFrame } from './protocol'
 
 const CONNECT_TIMEOUT_MS = 5000
 
@@ -217,17 +216,7 @@ export class WsTransport implements SerialTransport {
           // 先截下来按 Cmd 分流，其余原样交给 FrameParser（与直连串口一致）。
           const frontend = decodeFrontendFrame(d)
           if (frontend) {
-            if (frontend.kind === 'frontendStatus') {
-              const state: ConnState =
-                frontend.state === FrontendState.Connected
-                  ? 'connected'
-                  : frontend.state === FrontendState.Error
-                    ? 'error'
-                    : 'connecting'
-              const message =
-                state === 'connected' ? '已连接 V5' : state === 'error' ? '连接失败' : '正在连接…'
-              this.cb.onStatus(state, message)
-            } else if (frontend.kind === 'frontendAlert') {
+            if (frontend.kind === 'frontendAlert') {
               this.cb.onAlert?.({ cmd: frontend.cmd })
             } else {
               this.cb.onChartSuggest?.({

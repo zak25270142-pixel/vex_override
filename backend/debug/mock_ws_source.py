@@ -6,11 +6,11 @@
     .\\.venv\\Scripts\\python -m debug.mock_ws_source ws://127.0.0.1:8889 30
 
 帧就是后端与固件之间那套 A5|Cmd|Payload|XOR 二进制协议，装进 WS 二进制消息。
-后端每次 send 只发一帧（Proto 的 tx 队列逐帧出队），所以这里把一条消息当一帧解；
-若以后后端改成一消息多帧，这里要换成按帧头扫描的拆帧逻辑（见 udp_fake_device）。
+一条消息里可能并了多帧（后端 tx 队列逐帧出队，但 WS 发送不保证一消息一帧），
+所以按帧头扫描拆帧：目录请求/订阅/写参/按键/动作命令各自有固定长度。
 
-设备侧逻辑全部复用 debug/mock_v5.py 的 _MockV5Core：四张目录、订阅回执、
-100Hz 监控推送、Ping/Pong、停车回执——和真固件同一套应答。
+设备侧逻辑全部复用 debug/mock_v5.py 的 _MockV5Core：四张主表 + 两张枚举码表、
+订阅回执、100Hz 监控推送、Ping/Pong、动作命令回执——和真固件同一套应答。
 
 断线行为：后端重启/断开 → 本进程自动每秒重连一次；被 Ctrl+C 或 run_s 到点才退出。
 真车时不会启动本进程：它只是 debug/ 下的调试工具，不在后端运行路径上。
@@ -23,7 +23,7 @@ from websockets.sync.client import connect
 
 from app.config import CONFIG
 from app.protocol import build_frame
-from debug.mock_v5 import _MockV5Core
+from debug.mock_v5 import _MockV5Core, down_payload_len
 
 URL = sys.argv[1] if len(sys.argv) > 1 else f"ws://127.0.0.1:{CONFIG.ws_bind_port}"
 RUN_S = float(sys.argv[2]) if len(sys.argv) > 2 else 0.0  # 0 = 一直跑
@@ -72,8 +72,11 @@ def decode(msg: bytes) -> list[tuple[int, bytes]]:
         elif cmd in _DOWN_LEN:
             need = _DOWN_LEN[cmd]
         else:
-            i += 1
-            continue
+            payload = down_payload_len(cmd)   # 动作命令：按 mock 命令目录的字段宽度求和
+            if payload is None:
+                i += 1
+                continue
+            need = 3 + payload
         if i + need > len(msg):
             break
         out.append((cmd, msg[i + 2 : i + need - 1]))

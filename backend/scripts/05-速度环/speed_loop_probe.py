@@ -41,6 +41,8 @@ import sys
 import time
 from pathlib import Path
 
+import pandas as pd
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 
@@ -354,6 +356,27 @@ class Probe:
         if abs(dx) > 0.25:
             raise RuntimeError(f"复位失败，残差 {dx:+.3f}m，人工检查")
 
+    def wave(self, names):
+        """本段原始序列 {项名: [(秒, 值), ...]}，时间轴相对本段 start_log 零点。
+
+        L.wave 已随 /api/log/wave 一起删除（10-22），取原始点的正路是 print_log
+        落宽表 csv 再回读；临时文件写在本试次目录、读完即删，不留中间产物。
+        """
+        info = self.L.v.print_log(os.path.join(self.outdir, "_seg_tmp"), names,
+                                  csv=True, quiet=True)
+        path = info["files"]["csv"]
+        df = pd.read_csv(path)
+        t = df["t_ms"].to_numpy(dtype=float) / 1000.0
+        out = {}
+        for n in names:
+            if n not in df.columns:
+                continue
+            v = df[n]
+            keep = v.notna().to_numpy()
+            out[n] = list(zip(t[keep], v[keep].astype(float)))
+        os.remove(path)
+        return out
+
     def save_wave(self, prefix, wave):
         """把一段波形写成"长表"CSV（t_rel_s/item/value）。wave 形如 {名字: [(秒, 值), ...]}。"""
         names = [n for n in wave if wave[n]]
@@ -388,12 +411,12 @@ class Probe:
                 self._sleep(HOME_GUARD_S)
             except RuntimeError:
                 L.end_log()    # 先冻结本段，再取波形
-                self.save_wave("open_up_abort", L.wave(MON_OPEN))
+                self.save_wave("open_up_abort", self.wave(MON_OPEN))
                 self.wd.end_pulse()
                 raise
             L.end_log()
             self.wd.end_pulse()
-            w = L.wave(MON_OPEN)
+            w = self.wave(MON_OPEN)
             self.save_wave("open_up", w)
             lv = [x for _, x in w["左0转速"]][3:]
             rv = [x for _, x in w["右0转速"]][3:]
@@ -420,7 +443,7 @@ class Probe:
                 L.drive_volt(v)
                 self._sleep(pulse_s)
                 L.end_log()
-                w = L.wave(MON_OPEN)
+                w = self.wave(MON_OPEN)
                 self.save_wave("open_down", w)
                 lv = [x for _, x in w["左0转速"]][2:]
                 rv = [x for _, x in w["右0转速"]][2:]
@@ -505,7 +528,7 @@ class Probe:
                 except RuntimeError:
                     reason = self.wd.tripped or ""
                     L.end_log()    # 先冻结本段，再取波形
-                    w = L.wave(MON_CLOSED)
+                    w = self.wave(MON_CLOSED)
                     self.save_wave(f"closed_{gname}_t{tgt:g}_ABORT", w)
                     self.wd.end_pulse()
                     n_pts = len(w.get("左0转速") or [])
@@ -524,7 +547,7 @@ class Probe:
                     continue
                 self.wd.end_pulse()
                 L.end_log()
-                w = L.wave(MON_CLOSED)
+                w = self.wave(MON_CLOSED)
                 self.save_wave(f"closed_{gname}_t{tgt:g}", w)
 
                 # 不做稳态指标：原始点已全量落 *_wave.csv，判读交给看图的人 / AI。

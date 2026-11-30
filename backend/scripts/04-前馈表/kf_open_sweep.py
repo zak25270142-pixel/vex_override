@@ -11,8 +11,8 @@ kf_open_sweep.py —— 悬空状态下的组级开环扫描，反解速度环 k
     base  = 动摩擦 + (静摩擦 - 动摩擦) * exp(-|target|/3) + volt_min
 令 volt = V_ss 解出 o，即 kf 表节点 y：
     y(v) = (V_ss(v) - base(v)) / (volt_max - base(v))
-base/volt_max/volt_min 全部读取实车当前调参值（左右两侧分开建表，对应固件
-left_kf_table / right_kf_table）。x 节点与 robot_and_control.cpp 现有表一致。
+base/volt_min 读实车当前调参值，volt_max 是固件固定量程 ±12V（调参表无此项），
+左右两侧分开建表，对应固件 left_kf_table / right_kf_table。x 节点与 robot_and_control.cpp 现有表一致。
 
 产出：终端打印原始扫描表 + 左右两张节点表 + 可直接粘贴的 Vec2f 数组；
       原始数据落 pytest/probe_data/kf_open_<tag>.csv。
@@ -83,7 +83,7 @@ def main() -> None:
         pads = {s: (tval(bl, f"{'左' if s == 'L' else '右'}静摩擦", 1.5),
                     tval(bl, f"{'左' if s == 'L' else '右'}动摩擦", 0.8)) for s in "LR"}
         vmin = {s: tval(bl, f"{'左' if s == 'L' else '右'}0最小电压", 0.5) for s in "LR"}
-        vmax = {s: tval(bl, f"{'左' if s == 'L' else '右'}0最大电压", 12.0) for s in "LR"}
+        vmax = 12.0  # 固件满量程 ±12V；调参表没有"最大电压"项（L_max 已注释）
 
         out_dir = bl.out_path("kf_open_%s" % args.tag)   # 每档一段原始 CSV
         os.makedirs(out_dir, exist_ok=True)
@@ -91,7 +91,7 @@ def main() -> None:
         bl.sub(want)
         bl.sleep(0.3)
         print("调参基准：左 静/动摩擦 %.2f/%.2fV  右 %.2f/%.2fV  volt_min %.2fV  volt_max %.2fV"
-              % (pads["L"][0], pads["L"][1], pads["R"][0], pads["R"][1], vmin["L"], vmax["L"]))
+              % (pads["L"][0], pads["L"][1], pads["R"][0], pads["R"][1], vmin["L"], vmax))
 
         print("\n%-6s %8s %8s %8s %8s %8s %8s" % ("Vcmd", "L_rpm", "R_rpm", "L_Vact", "R_Vact", "I_L均", "I_R均"))
         for v in volts:

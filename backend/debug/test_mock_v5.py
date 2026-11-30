@@ -1,27 +1,21 @@
-"""Mock V5 内核自测（不连服务、不起 WS）：四张目录、回执、Ping/Pong、坏帧。
+"""Mock V5 内核自测（不连服务、不起 WS）：六张目录、回执、Ping/Pong、坏帧。
 
 运行: python -m debug.test_mock_v5
 """
 
 from __future__ import annotations
 
-import struct
-from functools import partial
-
 from app.protocol import (
     CmdGet,
     CmdPost,
+    Proto,
     ValueType,
-    decode_response,
     build_frame,
 )
 from debug.mock_v5 import _MockV5Core, command_send, request_column, set_tunable, subscribe
 
-# 目录请求便捷别名：request_column 绑定各自命令字
-request_tunable = partial(request_column, CmdGet.RequestTunable)
-request_monitor = partial(request_column, CmdGet.RequestMonitor)
-request_command = partial(request_column, CmdGet.RequestCommand)
-request_key_table = partial(request_column, CmdGet.RequestKeyColumn)
+# 目录表 id（与固件 column_table 一致）
+TUN, MON, CMD, KEY, SPIN, NAMES = 0, 1, 2, 3, 0xA0, 0xDF
 
 passed = 0
 failed = 0
@@ -42,30 +36,34 @@ def main() -> None:
     core = _MockV5Core(lambda f: frames.append((f[1], f[2:-1])))
     tick = lambda n: [core.tick() for _ in range(n)]  # noqa: E731
 
-    # ① 四张目录：全量请求 → 快照 + 末批 OK 尾字节带表内总项数
-    core.receive(request_tunable())
-    core.receive(request_monitor())
-    core.receive(request_command())
-    core.receive(request_key_table())
-    tick(60)
+    # ① 目录：四张主表 + 两张枚举码表，整表请求 → 快照 + 末批 OK 尾字节带表内总项数
+    for tid in (TUN, MON, CMD, KEY, SPIN, NAMES):
+        core.receive(request_column(tid))
+    tick(200)
 
     tun = [p for c, p in frames if c == CmdPost.TunableColumn]
     mon = [p for c, p in frames if c == CmdPost.MonitorColumn]
     cmd = [p for c, p in frames if c == CmdPost.CMDColumn]
-    key = [p for c, p in frames if c == CmdPost.KeyColumn]
-    check("调参目录 8 项", len(tun) == 8, f"got {len(tun)}")
-    check("监控目录 15 项", len(mon) == 15, f"got {len(mon)}")
-    check("命令目录 5 项", len(cmd) == 5, f"got {len(cmd)}")
-    check("按键目录 7 项", len(key) == 7, f"got {len(key)}")
+    name_frames = [p for c, p in frames if c == CmdPost.NormalColumn]
+    key = [p for p in name_frames if p[0] == KEY]
+    spin = [p for p in name_frames if p[0] == SPIN]
+    names = [p for p in name_frames if p[0] == NAMES]
+    check("调参目录 60 项", len(tun) == 60, f"got {len(tun)}")
+    check("监控目录 80 项", len(mon) == 80, f"got {len(mon)}")
+    check("命令目录 10 项", len(cmd) == 10, f"got {len(cmd)}")
+    check("按键目录 1 项", len(key) == 1, f"got {len(key)}")
+    check("速度环码表 6 条", len(spin) == 6, f"got {len(spin)}")
+    check("枚举类型名表 1 条", len(names) == 1, f"got {len(names)}")
 
     ok_infos = []
     for c, p in frames:
         if c != CmdPost.Response:
             continue
-        dec = decode_response(p)  # 整表请求收到即回：status=0x80 + 1B 表项数
+        dec = Proto.FrameParser.decode_response(p)  # 整表请求收到即回：status=0x80 + 1B 表项数
         if dec and dec[2] == 0x80 and len(dec[3]) == 1:
             ok_infos.append(dec[3][0])
-    check("四张表各有 OK 项数回执", sorted(ok_infos) == [5, 7, 8, 15], f"got {sorted(ok_infos)}")
+    check("每张表都有 OK 项数回执", sorted(ok_infos) == [1, 1, 6, 10, 60, 80],
+          f"got {sorted(ok_infos)}")
 
     # ② Ping → Pong
     n_pong = sum(1 for c, _ in frames if c == CmdPost.Pong)
@@ -77,7 +75,7 @@ def main() -> None:
     core.receive(subscribe(0, True, True))
     tick(10)
     sub_ok = any(
-        (dec := decode_response(p)) and dec[0] == CmdGet.Subscribe and dec[2] == 0x00
+        (dec := Proto.FrameParser.decode_response(p)) and dec[0] == CmdGet.Subscribe and dec[2] == 0x00
         for c, p in frames
         if c == CmdPost.Response
     )
@@ -92,26 +90,26 @@ def main() -> None:
     resp = [p for c, p in frames if c == CmdPost.Response][n_resp:]
     check("调参写入一帧 OK 回执", len(resp) == 1, f"got {len(resp)}")
     if resp:
-        d = decode_response(resp[0])
+        d = Proto.FrameParser.decode_response(resp[0])
         check("回执 echo_cmd/status", d is not None and d[0] == CmdGet.SetTunable and d[2] == 0x00)
         check("回执原话 payload 精确回显", d is not None and d[1] == want)
 
-    # ⑤ 动作命令：停车 OK；原地转向永远 BUSY 拒绝
-    core.receive(command_send(0x84, [], []))
-    core.receive(command_send(0x83, [ValueType.Float], [90.0]))
+    # ⑤ 动作命令：0x80 停止底盘 OK；0x81 原地转向永远 BUSY 拒绝
+    core.receive(command_send(0x80, [], []))
+    core.receive(command_send(0x81, [ValueType.Float], [90.0]))
     tick(1)
     stop_ok = busy = False
     for c, p in frames:
         if c != CmdPost.Response:
             continue
-        dec = decode_response(p)
+        dec = Proto.FrameParser.decode_response(p)
         if not dec:
             continue
-        if dec[0] == 0x84 and dec[2] == 0x00:
+        if dec[0] == 0x80 and dec[2] == 0x00:
             stop_ok = True
-        if dec[0] == 0x83 and dec[2] == 0xC2:
+        if dec[0] == 0x81 and dec[2] == 0xC2:
             busy = True
-    check("停车 → OK", stop_ok)
+    check("停止底盘 → OK", stop_ok)
     check("原地转向 → BUSY(0xC2)", busy)
 
     # ⑥ 坏帧静默丢弃（XOR 改坏一个字节，不应产生 Pong）

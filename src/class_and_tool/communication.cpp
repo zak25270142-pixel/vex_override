@@ -367,9 +367,9 @@ void USB_Comm::handle_command()
         uint8_t payload_len = rx_payload[0];
         if (payload_len == 0)
         {
-            // 表清单应答：info 段是 [id][count] 成对排列，一张表 2B，告诉上位机有哪几张表、各多少项，
-            // 后面按 id 逐表全量拉，不必硬编码表数。表数由外部数组定，所以直接拼进 tx_frame，
-            // 不另开临时数组（临时数组就得写死一个上限，白占栈）
+            for (uint8_t col = 0; col < column_count; col++)
+                columns[col].need_tx = columns[col].count;
+            pool_wr = pool_rd;
             const uint8_t info_len = 2 * column_count;
             for (uint8_t col = 0; col < column_count; col++)
             {

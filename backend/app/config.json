@@ -22,6 +22,7 @@
   "log_pages": 20,
   "log_page_size": 500,
   "same_tick_ms": 2.0,
+  "log_keep_s": 180.0,
   "pytest_dir": "pytest",
 
   "min_gap_ms": 2,

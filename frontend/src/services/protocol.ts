@@ -23,7 +23,6 @@ export enum CmdPost {
   /** 通用响应帧：[L][原话cmd][status][附加段][原话payload]，status 固定在 p[2] */
   Response = 5,
   /** 0xe0~0xef 前端帧段：后端自造、只发给前端，帧格式与上行帧一致、走独立 WS 消息 */
-  Status = 0xe0,
   Alert = 0xe1,
   ChartSuggest = 0xe2,
   /** 心跳回应：收到 Ping 即回，无 payload，整帧 A5 FF FF */
@@ -534,21 +533,11 @@ export function buildFrame(cmd: CmdGet | number, payload: number[] = []): Uint8A
    后端自己造的帧、不下发主控；作为独立 WS 二进制消息发送，
    前端 onmessage 按 Cmd 先截下来，不进 FrameParser。 */
 
-/** E0 状态帧 payload 的 state：与后端 Status 五态原样对齐（0~4），显示归一由前端自己做。 */
-export enum FrontendState {
-  Offline = 0,
-  Connecting = 1,
-  Connected = 2,
-  Reconnecting = 3,
-  Error = 4,
-}
-
 /** 曲线建议帧组数/每组上限：与后端 config.json 的 max_groups/max_items 同名同值，改配置须同步此处。 */
 export const SUGGEST_MAX_GROUPS = 4
 export const SUGGEST_MAX_ITEMS = 4
 
 export type FrontendFrame =
-  | { kind: 'frontendStatus'; state: number }
   | { kind: 'frontendAlert'; cmd: number }
   | { kind: 'frontendSuggest'; groups: number[][]; source: string; note: string }
 
@@ -560,7 +549,6 @@ export function decodeFrontendFrame(d: Uint8Array): FrontendFrame | null {
   if (xor !== d[d.length - 1]) return null
   const p = d.subarray(2, d.length - 1)
   const dec = new TextDecoder('utf-8')
-  if (d[1] === CmdPost.Status && p.length >= 2) return { kind: 'frontendStatus', state: p[0]! }
   if (d[1] === CmdPost.Alert && p.length >= 2) return { kind: 'frontendAlert', cmd: p[0]! }
   if (d[1] === CmdPost.ChartSuggest) {
     const groups: number[][] = []

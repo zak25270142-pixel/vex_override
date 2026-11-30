@@ -2,28 +2,29 @@
 脚本友好封装（HTTP 模式）：测试脚本只跟本类打交道，不碰帧和串口。
 
 本文件有两个类，别选错：
-    VexScript    薄的 HTTP 封装，一个方法对应一个 /api/* 接口。
+    ScriptAPI    薄的 HTTP 封装，一个方法对应一个 /api/* 接口。
                  需要精确控制、或要调本文件没包出来的接口时用。
     BackendLink  标定脚本的主力入口（推荐）。构造即就绪，
                  带目录名反查、看门狗、with 自动收车。分段记录惯例：每段 start_log → 测试 → end_log 一条独立曲线。
-                 内部持有一个 VexScript（self.v）。
+                 内部持有一个 ScriptAPI（self.v）。
 
 核心约定——脚本决定"记什么、何时开始、存哪里"，记录本身由后端干：
     sub() 登记要记的项 → start_log() → 这期间脚本只管发命令 → end_log() → print_log()
 
-典型用法：
-    from app.script_api import VexScript
+典型用法（推荐 BackendLink：写权全自动——构造即领权、后台线程续期、with 退出还权）：
+    from app.script_api import BackendLink
 
-    v = VexScript(base, device)
-    v.wait_connected()
-    v.sub("x")                 # 登记记录（顺带把该项提升为高速推送）
-    v.start_log()
-    for i in range(50):
-        v.cmd("直行", 0.1)
-        v.sleep(0.1)           # 可被上位机停车打断
-    v.end_log()
-    v.print_log("pytest/run")        # path 是基名，默认出 run.csv
-    v.stop()
+    with BackendLink(base, device) as bl:
+        bl.sub("x")                # 登记记录（顺带把该项提升为高速推送）
+        bl.start_log()
+        for i in range(50):
+            bl.cmd("直行", 0.1)
+            bl.sleep(0.1)          # 可被上位机停车打断
+        bl.end_log()
+        bl.print_log("pytest/run")       # path 是基名，默认出 run.csv
+
+底层 ScriptAPI 不代管写权：直接用时要自己 claim_script() / release_script()，
+脚本里优先用 BackendLink——它连"第二个脚本要早点报错"这件事都在 connect 时就做了。
 
 取整段标量（一段 = 一次 start_log → end_log）：
     v.calc("x", agg="mean")              # 后端只保留 mean/sum 两个聚合，聚合成标量
@@ -35,12 +36,32 @@
 
 import json
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any
 
 import requests
+
+
+class HttpStatusError(RuntimeError):
+    """HTTP >=400 的响应：仍是 RuntimeError（老的 except 照旧生效），但带状态码。
+
+    需要区分"权没了（409）"和"网络/抖一下"的地方用它——续期线程就是：
+    409 说明这局已经结束，别再无谓重试；其他错误下个周期接着试。
+    """
+
+    def __init__(self, path: str, status: int, text: str) -> None:
+        super().__init__(f"{path} -> {status}: {text}")
+        self.status = status
+
+
+_LEASE_S = 60.0
+'''写权租约（秒）。这是**客户端策略**，不是"脚本预计跑多久"——续期线程每 0.8×
+   自动续，只有整个进程卡死超过 1.2× 才会被别的脚本接管。取短一点是为了故障恢复快：
+   脚本崩了，最多一分多钟别人就能接手，不用等三分钟。
+   脚本不感知这个值：`BackendLink` 领权/续期/还权全自动，构造即就绪。'''
 
 
 def _as_list(v) -> list:
@@ -82,21 +103,21 @@ class ScriptAPI:
         return {"device": self.device, **params}
 
     def _get(self, path: str, **params):
-        """发 GET 取 JSON；HTTP >=400 抛 RuntimeError（带路径与响应体，便于定位）。"""
+        """发 GET 取 JSON；HTTP >=400 抛 HttpStatusError（带状态码，便于定位）。"""
         r = self._sess.get(f"{self.base}{path}", params=self._device_params(params),
                            headers=self._headers(), timeout=self.timeout)
         if r.status_code >= 400:
-            raise RuntimeError(f"{path} -> {r.status_code}: {r.text}")
+            raise HttpStatusError(path, r.status_code, r.text)
         return r.json()
 
     def _post(self, path: str, body: dict | None = None):
-        """发 POST（body 转 JSON）取响应 JSON；HTTP >=400 抛 RuntimeError。"""
+        """发 POST（body 转 JSON）取响应 JSON；HTTP >=400 抛 HttpStatusError。"""
         if self._sess is None:
             raise RuntimeError("请先 pip install requests")
         r = self._sess.post(f"{self.base}{path}", params={"device": self.device},
                             json=body or {}, headers=self._headers(), timeout=self.timeout)
         if r.status_code >= 400:
-            raise RuntimeError(f"{path} -> {r.status_code}: {r.text}")
+            raise HttpStatusError(path, r.status_code, r.text)
         return r.json()
 
     # ---------- 连接 / 目录 ----------
@@ -122,11 +143,11 @@ class ScriptAPI:
         return False
 
     def wait_tables(self, timeout: float = 5.0) -> bool:
-        """等到监控表或命令表到位。"""
+        """等到监控表与命令表都到位（监控表给中文名，命令表给 0x84 的电压槽数）。"""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             s = self._get(f"/api/status/{self.device}/columns")
-            if s.get("monitor_count", 0) > 0 or s.get("cmd_count", 0) > 0:
+            if s.get("monitor_count", 0) > 0 and s.get("cmd_count", 0) > 0:
                 return True
             time.sleep(0.2)
         return False
@@ -294,14 +315,23 @@ class ScriptAPI:
     def end_log(self) -> None:
         self._post("/api/log/end")
 
-    def claim_script(self, expected_s: float = 180.0) -> str:
+    def claim_script(self, expected_s: float = _LEASE_S) -> str:
         """领写权，拿服务端发的 session uuid（BackendLink.connect 里自动调）。
 
-        预期时长到期 ×1.2 自动退权；脚本正常收尾由 BackendLink.close 主动 release。
+        脚本一般不用碰它：BackendLink 构造时领权、后台线程续期、close 时还权。
+        直接用本类（薄 HTTP 封装）时才需要显式 claim/release。
         """
         resp = self._post("/api/script/claim", {"expected_s": expected_s})
         self.session = resp["session"]
         return self.session
+
+    def renew_script(self, expected_s: float = _LEASE_S) -> None:
+        """续写权：到期时刻从此刻再推 expected_s × 1.2。
+
+        只认当前持有者；已过期 → 409（HttpStatusError.status == 409），
+        说明这局已经结束，得重新 claim，不能拿旧 uuid 复活。
+        """
+        self._post("/api/script/renew", {"session": self.session, "expected_s": expected_s})
 
     def release_script(self) -> None:
         """还写权，让下一个脚本能立刻接管（BackendLink.close 里自动调）。"""
@@ -311,8 +341,10 @@ class ScriptAPI:
 
     def print_log(self, path: str | None = None, names=None,
                   csv: bool = True, meta: bool = False, plot: bool = False,
-                  if_clear: bool = False) -> dict:
+                  if_clear: bool = False, quiet: bool = False) -> dict:
         """导出记录并在本机打印摘要。path 是**基名**，不带后缀。
+
+        quiet=True 不打印摘要：按段反复导出、自己回读 csv 时用（否则每段刷一屏 JSON）。
 
         产物按开关组合：<基名>.csv / <基名>.meta.json / <基名>.png，共 5 种合法组合：
 
@@ -339,7 +371,8 @@ class ScriptAPI:
                 "csv": csv, "meta": meta, "plot": plot, "if_clear": if_clear,
             },
         )
-        print(json.dumps(info, ensure_ascii=False, indent=2))
+        if not quiet:
+            print(json.dumps(info, ensure_ascii=False, indent=2))
         return info
 
     def calc(self, expr: str, agg: str = "") -> dict:
@@ -362,7 +395,7 @@ class ScriptAPI:
         不要用 time.sleep 替代它——停车时脚本会继续往下跑，很危险。
         """
         # 每拍都查一次 status：一次 HTTP 往返 <1ms（同机），50ms 一拍开销可忽略。
-        # 用 VexScript.sleep 比 BackendLink.sleep 反应更快，但 HTTP 请求更频繁。
+        # 用 ScriptAPI.sleep 比 BackendLink.sleep 反应更快，但 HTTP 请求更频繁。
         end = time.monotonic() + seconds
         while time.monotonic() < end:
             if self.status().get("abort"):
@@ -394,7 +427,9 @@ _MOTOR_ID_PER_GROUP = 3
 class BackendLink:
     """测试脚本的通信底座：脚本只发命令，数据记录/统计交给后端。
 
-    构造即就绪（自动等连上、等目录、清 abort、拉目录），不用再写一遍前置检查：
+    构造即就绪（自动领写权、等连上、等目录、清 abort、拉目录），不用再写一遍前置检查。
+    写权全自动：领权在构造里，到期前由 `vex-write-renew` 线程按 `_LEASE_S` 续，
+    万一真过期且没被别人接走，线程会自己重新领；close()/with 退出自动还权。
         bl = BackendLink(base, device)
 
     惯用写法（脚本决定记什么；每段测量自己收一段，段起点就是本段零点）：
@@ -422,15 +457,15 @@ class BackendLink:
         device: str,
         connect: bool = True,
         timeout: float = 5.0,
-        expected_s: float = 180.0,
     ) -> None:
         # 来源标识：只给曲线建议防骚扰用（显示在建议条上溯源），不是写权凭证。
-        # 写权凭证由服务端 claim 发放，存在 self.v.session。
+        # 写权凭证由服务端 claim 发放，存在 self.v.session；租约见模块级 _LEASE_S，
+        # 脚本不传、也不该关心——领权/续期/还权全在这里自动做。
         self._source = uuid.uuid4().hex[:8]
-        self._expected_s = expected_s
         self.v = ScriptAPI(base, device, timeout=timeout)
         self.monitor_table: dict[str, int] = {}      # 中文名 -> index（重名保留 fast 槽）
-        # 逐台电压影子，形状 = 命令的形状：外层是组，内层是该组各台电压。
+        # 逐台电压影子：外层是组，内层是该组各台电压（本车每组 3 台）。
+        # 0x84 的帧宽比影子宽（命令目录声明 4 个电压槽），发送时补 0 到 _volt_slots。
         # 固件只有"组开环电压"，一次给齐一组，set_volt 用它把同组另外几台的当前值
         # 补上，才有"只改一台"的语义。按组存而不是拉平成一维：
         #   - 下发时直接 *self._volt[group]，不用算切片下标（算错了会发出错长的帧）；
@@ -439,6 +474,7 @@ class BackendLink:
         # stop_move() 里清零——那一下固件把所有电机电压归零，影子必须跟着走。
         self._volt: list[list[float]] = [[0.0] * _MOTOR_ID_PER_GROUP,
                                          [0.0] * _MOTOR_ID_PER_GROUP]
+        self._volt_slots = 0                         # 0x84 电压槽数，fetch_tables 从命令目录填
         self.tunable_table: dict[str, tuple] = {}    # 中文名 -> (index, 当前值)
         self._mon_fast: dict[str, bool] = {}
         # 看门狗用的本地缓存：一轮里问 x/y/yaw 三项，只发一次 HTTP 请求
@@ -451,6 +487,10 @@ class BackendLink:
         self._abort_val = False
         self._abort_at = 0.0
         self._abort_ttl = 0.1
+        # 续期线程：租约见模块级 _LEASE_S，脚本不传时长。后端不按命令续期（操作一下、
+        # 等 30~50s 再操作是常态），"我还活着"由这条线程每 0.8×租约 表达一次。
+        self._renew_stop = threading.Event()
+        self._renew_thread: threading.Thread | None = None
         if connect:
             self.connect()
 
@@ -485,12 +525,52 @@ class BackendLink:
         self.fetch_tables()
 
     def _claim(self) -> None:
-        """领写权；抢不到就把后端的话原样抛出来让人看明白。"""
-        self.v.claim_script(self._expected_s)
+        """领写权（脚本不感知）；抢不到就把后端的话原样抛出来，再起续期线程。"""
+        self.v.claim_script(_LEASE_S)
+        self._start_renew()
+
+    def _start_renew(self) -> None:
+        """起后台续期线程：每 0.8×租约 续一次，赶在后端 1.2× 到期之前。
+
+        后端不按命令续期（操作一下、等 30~50s 再操作是常态，按活跃度续期会把
+        待机误判成死亡），所以"我还活着"只有脚本自己知道，由这条线程表达。
+        收到 409 说明租约已经过期：先试着重领（自己是唯一候选就能拿回来，
+        比如进程被 GC/断点卡了一会儿）；重领失败才是真被别人接管，那就退出。
+        """
+        if self._renew_thread is not None and self._renew_thread.is_alive():
+            return
+        interval = max(1.0, _LEASE_S * 0.8)
+        self._renew_stop.clear()
+
+        def loop() -> None:
+            while not self._renew_stop.wait(interval):
+                try:
+                    self.v.renew_script(_LEASE_S)
+                except Exception as e:
+                    if isinstance(e, HttpStatusError) and e.status == 409:
+                        try:
+                            self.v.claim_script(_LEASE_S)
+                        except Exception:
+                            print("[warn] 写权已被别的脚本接管，续期线程退出")
+                            return
+                        print("[warn] 写权过期，已自动重新领权")
+                        continue
+                    print(f"[warn] 续期失败（下个周期再试）：{e}")
+
+        self._renew_thread = threading.Thread(target=loop, name="vex-write-renew", daemon=True)
+        self._renew_thread.start()
+
+    def _stop_renew(self) -> None:
+        """停续期线程（close 里调，必须在还权/关连接之前）。"""
+        self._renew_stop.set()
+        if self._renew_thread is not None:
+            self._renew_thread.join(timeout=2.0)
+            self._renew_thread = None
 
     def fetch_tables(self) -> None:
-        """拉监控 / 调参两张目录建名字→index 表（列表位置即 index）；同名条目保留 fast 槽。
+        """拉监控 / 调参 / 命令三张目录建名字→index 表（列表位置即 index）；同名条目保留 fast 槽。
 
+        命令表只用来取 0x84 的电压槽数（ARGC 是参数个数的唯一来源，见 _volt_slots）。
         目录走的是后端缓存（不是每次都打扰下位机），所以这个函数很便宜，
         脚本里想刷新就调，不用担心开销。
         """
@@ -509,6 +589,9 @@ class BackendLink:
             for k, it in enumerate(self.v.get_column("tunable"))
             if it is not None
         }
+        # 0x84 的电压槽数只认命令目录：不同车每组台数不同，本车 3 台但目录声明 4 槽
+        cmd = {it["name"]: it for it in self.v.get_column("cmd") if it is not None}
+        self._volt_slots = len(cmd["组开环电压"]["fields"]) - 1
         # 电机别名（L2 → 左2转速 之类）不在这里建：后端不认识任何命名约定，
         # 只认实车目录里的中文名或 index。需要别名的脚本在脚本侧自己维护。
         print(f"[column] 监控项 {len(self.monitor_table)}，调参项 {len(self.tunable_table)}")
@@ -547,7 +630,7 @@ class BackendLink:
             self.v.unsub(idx, type)
 
     def suggest_chart(self, groups, note: str = "") -> dict:
-        """推荐一套曲线配置（语义见 VexScript.suggest_chart）。
+        """推荐一套曲线配置（语义见 ScriptAPI.suggest_chart）。
 
         名字先在本机目录解析成 index 再发（与 sub 同口径：重名取 fast 槽），
         后端收到的是 index，不会有"订到另一个同名槽"的歧义。
@@ -582,7 +665,7 @@ class BackendLink:
         return self.v.print_log(path, csv=csv, meta=meta, plot=plot)
 
     def calc(self, expr: str, agg: str = "") -> dict:
-        """对本段记录做表达式计算并聚合成标量（转发 VexScript.calc）。
+        """对本段记录做表达式计算并聚合成标量（转发 ScriptAPI.calc）。
 
         agg 只支持 mean/sum；复杂分析走 print_log 导 csv + pandas 回读。
         """
@@ -697,7 +780,8 @@ class BackendLink:
         motor_id: 0~2 = 左组第 0~2 台，3~5 = 右组第 0~2 台
         volts:    目标电压，±12V（越界被目录范围校验挡下报 400）
 
-        固件只有"组开环电压"(0x84)：组是电压的最小控制单位，一帧给齐 3 台。
+        固件只有"组开环电压"(0x84)：组是电压的最小控制单位，一帧给齐整组。
+        帧宽由命令目录声明（本车每组 3 台、目录给 4 个电压槽，多的补 0，固件只读前 3 个）。
         这里用影子 _volt 把同组另外两台的原值一起发下去，脚本层才保得住"只改一台"。
         顺手的好处：一次下发是原子的，不会出现"改到第 2 台时第 1 台还留在旧值"的中间态。
 
@@ -711,7 +795,8 @@ class BackendLink:
 
         vals = list(self._volt[group])  # 只复制这一组，另一组原样
         vals[slot] = volts
-        r = self.cmd("组开环电压", group, *vals)
+        send = vals + [0.0] * (self._volt_slots - len(vals))  # 多余电压槽补 0
+        r = self.cmd("组开环电压", group, *send)
         self._volt[group] = vals  # 只在成功下发后落影子，被拒时不留幻影
         return r
 
@@ -723,7 +808,8 @@ class BackendLink:
         """
         for group, g in enumerate(self._volt):
             vals = [volts] * len(g)
-            self.cmd("组开环电压", group, *vals)
+            send = vals + [0.0] * (self._volt_slots - len(vals))  # 多余电压槽补 0
+            self.cmd("组开环电压", group, *send)
             self._volt[group] = vals
 
     # 收车只有一个入口：close()（0x80 → end_log → clear_subs → 断连接）。
@@ -740,7 +826,7 @@ class BackendLink:
         return self.cmd("设置底盘目标速度", left, right)
 
     def set_tunable(self, name: str, value: float) -> dict:
-        """写调参项（转发 VexScript.set_tunable）；下位机回显后上位机表格自会更新。"""
+        """写调参项（转发 ScriptAPI.set_tunable）；下位机回显后上位机表格自会更新。"""
         return self.v.set_tunable(name, value)
 
     # ---------- 时序 / 中止 ----------
@@ -749,7 +835,7 @@ class BackendLink:
         """可被上位机停车打断的等待。
 
         不要用 time.sleep 替代——停车时脚本会继续往下跑。
-        abort 状态按 _abort_ttl(100ms) 缓存查询，比 VexScript.sleep 省 HTTP，
+        abort 状态按 _abort_ttl(100ms) 缓存查询，比 ScriptAPI.sleep 省 HTTP，
         代价是最坏 100ms 才响应停车（0.1s 粒度与原实现一致）。
         """
         end = time.monotonic() + seconds
@@ -800,4 +886,5 @@ class BackendLink:
                 step()
             except Exception:
                 pass
+        self._stop_renew()
         self.v.close()

@@ -444,12 +444,11 @@ def main() -> None:
             print("参数取 motors[0]，与速度反馈同台\n")
             for sd in sides:
                 cn = SIDE_CN[sd]
-                cn = SIDE_CN[sd]
                 st_dz = tun(bl, f"{cn}静摩擦")
                 dy_dz = tun(bl, f"{cn}动摩擦")
                 vmin = tun(bl, f"{cn}0最小电压")
                 vf = tun(bl, f"{cn}0电压系数", 1.0)
-                vmax = tun(bl, f"{cn}0最大电压", 12.0)
+                vmax = 12.0  # 固件满量程 ±12V；调参表没有"最大电压"项（L_max 已注释）
                 print(f"{cn}侧  静摩擦={st_dz:g}V 动摩擦={dy_dz:g}V "
                       f"volt_min={vmin:g}V volt_factor={vf:g} volt_max={vmax:g}V")
                 if vf <= 0:

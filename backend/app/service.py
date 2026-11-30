@@ -24,36 +24,47 @@ from .protocol import (
     CmdPost,
     ValueType,
     build_frame,
-    build_frontend_chart_suggest,
     check_value_type,
 )
 
 logger = logging.getLogger("vex.service")
 
 
-def get_column(p: Proto, table_kind: str) -> list[Proto.KeyItem | Proto.CmdItem | None]:
+def _table(p: Proto, table_id: int) -> dict:
+    """取目录表的项字典；表还没到就是空表（读路径统一按"空"处理）。"""
+    col = p.store.columns.get(table_id)
+    return col.table if col is not None else {}
+
+
+def _name(p: Proto, table_id: int, index: int) -> str:
+    """取目录项中文名；表或项还没到就退回下标字符串。"""
+    item = _table(p, table_id).get(index)
+    return item.name if item is not None else str(index)
+
+
+def get_column(p: Proto, table_kind: str) -> list[Proto.Store.NameItem | Proto.Store.CmdItem | None]:
     """按表类型取整张表"""
     t = table_kind.lower()
     if t in ("monitor", "mon"):
-        table, base = p.column(CmdPost.MonitorColumn).table, 0
+        table, base = _table(p, CmdPost.MonitorColumn), 0
     elif t in ("tunable", "tun"):
-        table, base = p.column(CmdPost.TunableColumn).table, 0
+        table, base = _table(p, CmdPost.TunableColumn), 0
     elif t in ("cmd", "command", "commands"):
         table = {
             cmd: data
-            for cmd, data in p.cmd_table.items()
+            for cmd, data in p.store.items()
             if CONFIG.cmd_action_min <= cmd <= CONFIG.cmd_action_max
         }
         base = CONFIG.cmd_action_min
     elif t in ("key", "keys"):
-        table, base = p.column(CmdPost.NormalColumn).table, 0
+        table, base = _table(p, CmdPost.NormalColumn), 0
     else:
         raise ValueError("type 必须是 monitor | tunable | cmd | key")
     # list() 快照：HTTP 线程读、rx 线程目录 burst 写（R1）
     snap = list(table.items())
     if not snap:
         return []
-    out: list[Proto.KeyItem | Proto.CmdItem | None] = [None] * (max(k for k, _ in snap) - base + 1)
+    out: list[Proto.Store.NameItem | Proto.Store.CmdItem | None] = [None] * (max(k for k, _ in snap) - base + 1)
     for k, e in snap:
         i = k - base
         if 0 <= i < len(out):
@@ -83,7 +94,7 @@ def read_item(p: Proto, index_or_name) -> dict:
     互为见证，不是替代关系。
     """
     idx = resolve_monitor(p, index_or_name)
-    c = p.column(CmdPost.MonitorColumn).table.get(idx)
+    c = _table(p, CmdPost.MonitorColumn).get(idx)
     if c is None or c.type is None:
         raise KeyError(f"监控项尚无数据（先 push 订阅再 read）: {index_or_name}")
     # lag_ms：落后前沿多少 ms（mod 65536 相减，回绕/长间隔都精确）。
@@ -92,12 +103,12 @@ def read_item(p: Proto, index_or_name) -> dict:
     # （低速项上限），免疫传输延迟；链路冻结时前沿钉住不动，外推让 lag
     # 随 PC 时间增长——300ms 后报旧，链路冻结时不存在"没人报旧"的窗口。
     lag_ms = None
-    if c.stamp is not None and p.latest_mon_raw is not None:
+    if c.stamp is not None and p.store.latest_mon_raw is not None:
         elapsed_ms = min(
-            (time.monotonic() - p.latest_mon_at) * 1000.0,
+            (time.monotonic() - p.store.latest_mon_at) * 1000.0,
             CONFIG.fw_lag_extrapolate_cap_ms,
         )
-        lag_ms = float((p.latest_mon_raw + int(elapsed_ms) - c.stamp) & 0xFFFF)
+        lag_ms = float((p.store.latest_mon_raw + int(elapsed_ms) - c.stamp) & 0xFFFF)
     return {
         "index": idx,
         "name": c.name,
@@ -134,7 +145,7 @@ def key_event(p: Proto, index_or_name, state: int) -> None:
         raise ValueError(f"state 必须是 0(抬起) 或 1(按下)，实际是 {state!r}")
     idx = resolve_key(p, index_or_name)
     # 与动作命令同等待遇：入队即登记待确认，固件回 Response 才算成，超时原帧重发
-    p.cmd_table[CmdGet.KeyEvent].send(idx, state)
+    p.store[CmdGet.KeyEvent].send(idx, state)
 
 
 def cmd(p: Proto, index_or_name, *args) -> None:
@@ -169,7 +180,7 @@ def cmd(p: Proto, index_or_name, *args) -> None:
             lo, hi = f.min, f.max
             if (lo is not None and v < lo) or (hi is not None and v > hi):
                 raise ValueError(f"命令 {cmd_data.name} 的参数 {f.name}={v} 超出范围（{lo}~{hi}）")
-    p.cmd_table[cmd_byte].send(values)
+    p.store[cmd_byte].send(values)
 
 
 def set_tunable_value(p: Proto, index_or_name, value) -> None:
@@ -182,19 +193,19 @@ def set_tunable_value(p: Proto, index_or_name, value) -> None:
     """
     check_abort(p)
     idx = resolve_tunable(p, index_or_name)
-    item = p.column(CmdPost.TunableColumn).table[idx]
+    item = _table(p, CmdPost.TunableColumn)[idx]
     # 与 cmd 同一把尺子按目录声明类型校验：数值项只收 int/float、
     # Color 项只收 "#RRGGBB" 字符串。字符串/None/列表一律 400，
     # 不再静默编 0——静默 0 会把笔误伪装成"生效且值为 0"
     check_value_type(f"调参项[{item.name}]", item.type, value)
-    p.cmd_table[CmdGet.SetTunable].send(idx, value)
+    p.store[CmdGet.SetTunable].send(idx, value)
 
 
 # ---------- 名字寻址 ----------
 
 
 def _name_index(
-    table: dict[int, Proto.KeyItem | Proto.CmdItem], name: str
+    table: dict[int, Proto.Store.NameItem | Proto.Store.CmdItem], name: str
 ) -> int | None:
     """按中文名找 index：O(n) 扫表，精确匹配优先，重名取最后一个。
 
@@ -227,9 +238,9 @@ def resolve_monitor(p: Proto, index_or_name) -> int:
         return index_or_name
     name = str(index_or_name)
     # HTTP 传过来的 index 是字符串数字（如 "5"），先按数字解释
-    if name.isdigit() and int(name) in p.column(CmdPost.MonitorColumn).table:
+    if name.isdigit() and int(name) in _table(p, CmdPost.MonitorColumn):
         return int(name)
-    idx = _name_index(p.column(CmdPost.MonitorColumn).table, name)
+    idx = _name_index(_table(p, CmdPost.MonitorColumn), name)
     if idx is None:
         raise KeyError(f"监控项不存在: {index_or_name}")
     return idx
@@ -246,34 +257,34 @@ def resolve_tunable(p: Proto, index_or_name) -> int:
         return index_or_name
     name = str(index_or_name)
     # HTTP 传过来的 index 是字符串数字（如 "3"），先按数字解释（与 resolve_monitor 一致）
-    if name.isdigit() and int(name) in p.column(CmdPost.TunableColumn).table:
+    if name.isdigit() and int(name) in _table(p, CmdPost.TunableColumn):
         return int(name)
-    idx = _name_index(p.column(CmdPost.TunableColumn).table, name)
+    idx = _name_index(_table(p, CmdPost.TunableColumn), name)
     if idx is None:
         raise KeyError(f"调参项不存在: {index_or_name}")
     return idx
 
 
-def resolve_cmd(p: Proto, index_or_name) -> tuple[int, Proto.CmdItem]:
+def resolve_cmd(p: Proto, index_or_name) -> tuple[int, Proto.Store.CmdItem]:
     """把"命令字或中文名"解析成 (命令字, 命令数据)；名字最后忽略大小写容错。
 
     index_or_name: int（命令字，必须是命令目录里的 key）或 str（命令中文名）
-    返回: (命令字, Proto.CmdItem)；命令字就是 cmd_table 的 key，不在数据里重复存
+    返回: (命令字, Proto.Store.CmdItem)；命令字就是 store 的 key，不在数据里重复存
     抛错: KeyError 命令字/名字不在命令目录里
     """
     if isinstance(index_or_name, int):
-        if index_or_name not in p.cmd_table.by_type[CmdType.Action]:
+        if index_or_name not in p.store.by_type[CmdType.Action]:
             raise KeyError(f"命令字不存在: 0x{index_or_name:02X}")
-        return index_or_name, p.cmd_table[index_or_name]
+        return index_or_name, p.store[index_or_name]
     name = str(index_or_name)
-    actions: dict[int, Proto.CmdItem] = {}
-    for cmd_byte, data in p.cmd_table.items():
+    actions: dict[int, Proto.Store.CmdItem] = {}
+    for cmd_byte, data in p.store.items():
         if CONFIG.cmd_action_min <= cmd_byte <= CONFIG.cmd_action_max:
             actions[cmd_byte] = data
     idx = _name_index(actions, name)
     if idx is None:
         raise KeyError(f"命令不存在: {index_or_name}")
-    return idx, p.cmd_table[idx]
+    return idx, p.store[idx]
 
 
 def resolve_key(p: Proto, index_or_name) -> int:
@@ -284,13 +295,13 @@ def resolve_key(p: Proto, index_or_name) -> int:
     抛错: KeyError 按键不在按键目录里
     """
     if isinstance(index_or_name, int):
-        if index_or_name not in p.column(CmdPost.NormalColumn).table:
+        if index_or_name not in _table(p, CmdPost.NormalColumn):
             raise KeyError(f"按键不存在: {index_or_name}")
         return index_or_name
     name = str(index_or_name)
-    if name.isdigit() and int(name) in p.column(CmdPost.NormalColumn).table:
+    if name.isdigit() and int(name) in _table(p, CmdPost.NormalColumn):
         return int(name)
-    idx = _name_index(p.column(CmdPost.NormalColumn).table, name)
+    idx = _name_index(_table(p, CmdPost.NormalColumn), name)
     if idx is None:
         raise KeyError(f"按键不存在: {index_or_name}")
     return idx
@@ -317,7 +328,7 @@ def sub(
     """
     idx = resolve_monitor(p, index_or_name)
     kind = kind.lower()
-    entry = p.column(CmdPost.MonitorColumn).table.get(idx)
+    entry = _table(p, CmdPost.MonitorColumn).get(idx)
     name = entry.name if entry and entry.type is not None else None   # 目录没到就没有真名，别编空串
     result = {"index": idx, "name": name, "push": None, "log": None}
 
@@ -335,7 +346,7 @@ def sub(
             if p.api.log.recording and idx not in p.api.log.col_by_index:
                 logger.warning("记录期间新登记 %s：不进本段（列集合在 start_log 已定死），"
                                "要记它请重新 start_log",
-                               p.column(CmdPost.MonitorColumn).get_name(idx))
+                               _name(p, CmdPost.MonitorColumn, idx))
             # 日志要有数据可记：不是高速推送就自动提升（前提/提升二选一，统一提升）
             if kind == "log":
                 if not entry.is_fast():
@@ -374,7 +385,7 @@ def suggest_chart(p: Proto, groups, note: str = "", source: str = "") -> dict:
         raise ValueError("空建议（所有组都是空的）不推：那只会把上位机的曲线清光")
 
     sug_id = uuid.uuid4().hex[:8]
-    p.broadcast_bytes(build_frontend_chart_suggest(parsed, source, note))
+    p.frontend.push_chart_suggest(parsed, source, note)
     logger.info("推曲线建议 %s：%d 组（source=%s）", sug_id, len(parsed), source or "-")
     return {"id": sug_id}
 
@@ -382,17 +393,17 @@ def suggest_chart(p: Proto, groups, note: str = "", source: str = "") -> dict:
 def emergency_stop(p: Proto) -> dict:
     """STOPALL：作废当前命令生命周期 + 下发所有停车命令字。
 
-    与断链共用 clean_runtime；差别只在停车帧要发出去（断链时没有链路可发）。
+    与断链共用 life.reset()；差别只在停车帧要发出去（断链时没有链路可发）。
     停车不清记录缓冲——脚本可能还要人为导出一次。
     没登记 SPEC=Stop 命令字时退化成只停脚本。
     """
-    p.clean_runtime()
+    p.life.reset()
     stop_idxs = [
-        cmd_byte for cmd_byte in p.cmd_table.by_type[CmdType.Action]
-        if p.cmd_table[cmd_byte].type is CmdType.Stop
+        cmd_byte for cmd_byte in p.store.by_type[CmdType.Action]
+        if p.store[cmd_byte].type is CmdType.Stop
     ]
     for stop_idx in stop_idxs:
-        p.send_frame(build_frame(stop_idx, b""))  # 停车帧也要确认：收不到必须重发
+        p.store.send_frame(build_frame(stop_idx, b""))  # 停车帧也要确认：收不到必须重发
     return {"cmd_index": stop_idxs[0] if stop_idxs else None}
 
 
@@ -467,7 +478,7 @@ def _log_used_cols(p: Proto) -> list[int]:
 def log_frame(p: Proto, names=None):
     """取整段记录为 pandas 宽表：行 = 拍，列 = 监控项中文名，格 = 值，NaN = 该拍缺。
 
-    这是记录数据的唯一取用形态。行在 _record 写入时就按拍对齐好了，
+    这是记录数据的唯一取用形态。行在 LogHub.record 写入时就按拍对齐好了，
     所以 csv / 图 / calc 都直接吃它，不再有"打散成长表 → 再分桶重组"的中间层。
     实测（50 项 × 5000 帧 = 250k 样本）取这一步：旧 57.9 ms（物化 250k 个
     LogRow 再排序分桶）→ 新 2.2 ms（矩阵切片 + DataFrame）。注意这只是"取数"，
@@ -490,14 +501,14 @@ def log_frame(p: Proto, names=None):
         for i, c in p.api.log.col_by_index.items():
             index_by_col[c] = i
     idxs = [c for c in idxs if c < len(index_by_col)]
-    cols = [p.column(CmdPost.MonitorColumn).get_name(index_by_col[c]) for c in idxs]
+    cols = [_name(p, CmdPost.MonitorColumn, index_by_col[c]) for c in idxs]
     if n == 0 or not cols:
         return pandas.DataFrame(numpy.zeros((0, len(cols))), columns=cols,
                             index=pandas.Index([], name="t_ms"))
 
     df = pandas.DataFrame(mat[:, idxs], columns=cols)
     df["_t"] = t
-    # 行合并兜底：_record 只跟"上一行"比，同一拍的样本若到达顺序被打乱
+    # 行合并兜底：LogHub.record 只跟"上一行"比，同一拍的样本若到达顺序被打乱
     # （时间戳回退，或同一拍被拆成多帧且中间插进了别的拍），就会开成两行。
     # 这里按 t 排序后把相邻且相差 ≤ same_tick_ms 的行并成一行（两行的非空格子
     # 互相填充），使"同一拍 → 同一行"这个不变量与到达顺序无关。
@@ -530,7 +541,7 @@ def calc(p: Proto, expr: str, agg: str = "") -> dict:
     agg ：mean / sum（必填；没有"逐点序列"选项——要原始点就 print_log 导 csv）
 
     逐点对齐不用操心：记录宽表的行就是"拍"，同一拍的各项已经在同一行上
-    （_record 按 ± same_tick_ms 定行），所以这里直接在整列上做算术。
+    （LogHub.record 按 ± same_tick_ms 定行），所以这里直接在整列上做算术。
     某一拍缺项 → 该拍算出 NaN → 聚合时跳过，不整段报错。
 
     项的取值来源：有历史序列的（已登记 + 本段有样本）逐点参与运算；
@@ -629,7 +640,7 @@ an 就地转 400，别留到 JSON 序列化时才炸。
         if n in df.columns:
             seq[n] = df[n]
         else:
-            c = p.column(CmdPost.MonitorColumn).table.get(resolve_monitor(p, n))
+            c = _table(p, CmdPost.MonitorColumn).get(resolve_monitor(p, n))
             if c is None or c.type is None or c.stamp is None:
                 # 目录还没到 / 只有目录初值没推送过，不能当实测值参与运算
                 missing[n] = "没有任何取值"
@@ -745,29 +756,50 @@ def _write_meta(p: Proto, target: Path, df) -> None:
     """CSV 的语义快照：每列单位/类型、本段登记全集、丢帧数、时间轴含义。
 
     数据本体只在 CSV 里，这里不重复存样本；samples 由 CSV 一数就有。
+    枚举项在 CSV 里保持数值（码表下标），标签放这里：枚举码表 id 与 type 同段，
+    _table(p, type) 就是 {值: 标签}，读的人不必再猜 0 代表哪个状态。
     """
     cols = []
     for name in df.columns:
-        idx = _name_index(p.column(CmdPost.MonitorColumn).table, name)
-        c = p.column(CmdPost.MonitorColumn).table.get(idx) if idx is not None else None
-        cols.append({
+        idx = _name_index(_table(p, CmdPost.MonitorColumn), name)
+        c = _table(p, CmdPost.MonitorColumn).get(idx) if idx is not None else None
+        type_ = c.type if c else None
+        entry = {
             "index": -1 if idx is None else idx,
             "name": name,
             "unit": c.unit if c else "",
-            "type": c.type if c else None,
-        })
+            "type": type_,
+            "type_name": _type_name(type_),
+        }
+        if type_ is not None and CONFIG.enum_type_min <= type_ <= CONFIG.enum_type_max:
+            entry["labels"] = {str(k): v for k, v in _table(p, type_).items()}
+        elif type_ == ValueType.Color:
+            entry["format"] = "0xRRGGBB"
+        cols.append(entry)
     meta = {
         "created": datetime.now().isoformat(timespec="seconds"),
         "dropped": max(0, p.api.log.item_count - CONFIG.log_pages * CONFIG.log_page_size),
         "t_ms": "相对 start_log 零点的整数毫秒；每行一拍",
         "registered": [
-            {"index": i, "name": p.column(CmdPost.MonitorColumn).get_name(i)}
+            {"index": i, "name": _name(p, CmdPost.MonitorColumn, i)}
             for i in p.api.log.registered
         ],
         "columns": cols,
     }
     with open(target, "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
+
+
+def _type_name(type_: int | None) -> str:
+    """类型码 → 可读名：枚举段统一叫 enum，未知码给 0x 形式。"""
+    if type_ is None:
+        return "unknown"
+    if CONFIG.enum_type_min <= type_ <= CONFIG.enum_type_max:
+        return "enum"
+    try:
+        return ValueType(type_).name.lower()
+    except ValueError:
+        return f"0x{type_:02X}"
 
 
 def _write_csv(target: Path, df) -> tuple[list[str], dict[str, int]]:
@@ -792,45 +824,249 @@ def _write_csv(target: Path, df) -> tuple[list[str], dict[str, int]]:
 def _write_plot(p: Proto, target: Path, df) -> None:
     """按监控项作图并导出图片，横轴为相对本段零点的秒。
 
-    一个单位一个子图、各自独立 y 轴：电压(0~12V)和电流(0~0.5A)共用一个 y 轴时，
-    电流会被压成贴底的直线，看不出任何起伏。子图上下排列、共享 x 轴，便于对齐看相位。
-
+    数值项按单位分泳道画折线、各自独立 y 轴：电压(0~12V)和电流(0~0.5A)共用
+    一个 y 轴时，电流会被压成贴底的直线，看不出起伏；泳道共享 x 轴，便于对齐相位。
+    枚举/Bool/颜色项不带坐标框，只留标尺级的标记（线宽按 pt 给，120dpi 下 1pt≈1.7px）：
+      枚举 → 1px 横线按值上色；颜色不变的长段两端加 <>、段上方写名称，右侧横排色例
+      Bool/OnOff → 0/1 阶梯线（高低差 2~3px），颜色不变的长段两端加 <>
+      颜色 → 3px 色带 + 细黑边，断采处留空
+    行高按英寸给、行距也按英寸插空行（gridspec 的 hspace 按平均行高算，
+    标记泳道一薄就会被撑出几十像素的空当），数值间留 0.14in，数值与标记之间
+    留 0.26in 放 x 刻度。
     matplotlib 延迟导入——不画图的后端无需安装它。
     """
     import matplotlib
 
     matplotlib.use("Agg")  # 后端无 GUI，必须用非交互后端
     import matplotlib.pyplot as plt
+    import matplotlib.ticker as mticker
+    from matplotlib.collections import LineCollection
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
 
     # 监控项多是中文名，Windows 常见中文字体兜底，避免图例变成方块
     plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "DejaVu Sans"]
     plt.rcParams["axes.unicode_minus"] = False
 
-    # 按单位分组（保序：目录里先出现的单位在上）
-    by_unit: dict[str, list[str]] = {}
-    for name in df.columns:
-        idx = _name_index(p.column(CmdPost.MonitorColumn).table, name)
-        u = _mon_unit(p, -1 if idx is None else idx) or "值"
-        by_unit.setdefault(u, []).append(name)
-
-    n = max(1, len(by_unit))
-    fig, axes = plt.subplots(n, 1, figsize=(12, 3.0 * n), sharex=True, squeeze=False)
     t = df.index.to_numpy() / 1000.0
-    for i, (u, cols) in enumerate(by_unit.items()):
-        ax = axes[i][0]
-        for c in cols:
-            # 缺样本的拍是 NaN，matplotlib 会断线而不是连成直线——正是要的效果
-            ax.plot(t, df[c].to_numpy(), linewidth=1, label=c)
-        ax.set_ylabel(u)
-        ax.grid(True, alpha=0.3)
-        ax.legend(loc="upper right", fontsize=7, ncol=3)
-    axes[-1][0].set_xlabel("t / s（相对本段零点）")
-    fig.tight_layout()
-    fig.savefig(target, dpi=120)
+    # 数值项按单位合并（保序：目录里先出现的单位在上）；状态/颜色项在下方各占一条标尺
+    by_unit: dict[str, list[str]] = {}
+    state_cols: list[tuple[str, dict[int, str]]] = []
+    bool_cols: list[str] = []
+    color_cols: list[str] = []
+    for name in df.columns:
+        item = _mon_item(p, name)
+        type_ = item.type if item else None
+        if type_ is not None and CONFIG.enum_type_min <= type_ <= CONFIG.enum_type_max:
+            state_cols.append((name, {k: str(v) for k, v in _table(p, type_).items()}))
+        elif type_ in (ValueType.Bool, ValueType.OnOff):
+            bool_cols.append(name)
+        elif type_ == ValueType.Color:
+            color_cols.append(name)
+        else:
+            by_unit.setdefault((item.unit if item else "") or "值", []).append(name)
+    # 行表：(类别, 名字, 载荷, 行高英寸)。gap 是占位空行，只用来撑开间距
+    rows: list[tuple[str, str, object, float]] = []
+    for i, (unit, cols) in enumerate(by_unit.items()):
+        if i:
+            rows.append(("gap", "", None, 0.14))
+        rows.append(("unit", unit, cols, 1.5))
+    marker = ([("state", name, labels, 0.19) for name, labels in state_cols]
+              + [("bool", name, None, 0.09) for name in bool_cols]
+              + [("color", name, None, 0.09) for name in color_cols])
+    if marker:
+        rows.append(("gap", "", None, 0.26 if by_unit else 0.0))
+        for i, r in enumerate(marker):
+            if i:
+                rows.append(("gap", "", None, 0.05))
+            rows.append(r)
+    if not rows:
+        rows = [("unit", "值", [], 1.5)]  # 空段：出一张空图，别让 savefig 报错
+    # 枚举值 → 颜色：按码表键序取色，色条与右侧图例共用这一份映射
+    palette = ["#4c78a8", "#f58518", "#54a24b", "#e45756",
+               "#72b7b2", "#b279a2", "#eeca3b", "#9d755d"]
+    color_of = {
+        name: {v: palette[i % len(palette)] for i, v in enumerate(sorted(labels))}
+        for name, labels in state_cols
+    }
+    fig, axes = plt.subplots(
+        len(rows), 1, figsize=(12, sum(r[3] for r in rows) + 0.2),
+        squeeze=False, sharex=True,
+        gridspec_kw={"height_ratios": [r[3] for r in rows], "hspace": 0.0},
+    )
+    real: list = []  # 真正的泳道（gap 行不算），切分虚线和 x 轴都只碰这些
+    cuts: set[float] = set()
+    span = (t[-1] - t[0]) if len(t) else 0.0
+    # 一像素对应多少秒：绘图区宽 11.2in × 120dpi ≈ 1350px。比它还窄的段照原样画会被
+    # 抗锯齿冲成一片白（看起来像"没数据"），所以至少给 1px 宽——抖动段要看得见是"在跳"，
+    # 而不是"缺采"
+    px = span / 1350.0 if span > 0 else 0.0
+    # 段宽门槛：窄于此的段不写字、不划边界虚线——抖动区只剩色条，不生成一堆线和字
+    wide = 0.03 * span if span > 0 else 0.0
+    last_unit_ax = None
+    for ax, (kind, key, payload, _h) in zip(axes[:, 0], rows):
+        if kind == "gap":
+            ax.axis("off")
+            continue
+        real.append(ax)
+        if kind == "unit":
+            for c in payload:
+                # 缺样本的拍是 NaN，matplotlib 会断线而不是连成直线——正是要的效果
+                ax.plot(t, df[c].to_numpy(), linewidth=1, label=c)
+            ax.set_ylabel(key)
+            ax.grid(True, alpha=0.3)
+            ax.legend(loc="upper right", fontsize=7, ncol=3)
+            last_unit_ax = ax
+            continue
+        # 标记泳道：去框去刻度，只留标记本身
+        ax.set_yticks([])
+        ax.set_ylim(0, 1)
+        ax.grid(False)
+        ax.tick_params(axis="x", which="both", bottom=False, labelbottom=False)
+        for spine in ax.spines.values():
+            spine.set_visible(False)
+        # 泳道很窄，竖排名字会互相压住；横排右对齐，让 tight_layout 去留边
+        ax.set_ylabel(key, fontsize=6, rotation=0, ha="right", va="center", labelpad=4)
+        if kind == "bool":
+            # 单条 0/1 阶梯线（高低差 2~3px），稳定带两端加 <> 并在所有泳道上划虚线
+            v = df[key].to_numpy()
+            ax.set_ylim(-1.0, 2.0)
+            ax.step(t, v, where="post", color="#3d6187", linewidth=0.7)
+            # 阶梯线本身就看得出高低与切换点，不再叠箭头；稳定带只留两端虚线
+            for a, b, _val in _value_runs(t, v)[0]:
+                bb = b if b > a else a + max(span * 0.001, 0.001)
+                if wide and bb - a > wide:
+                    cuts.update((a, bb))
+            continue
+        runs = _value_runs(t, df[key].to_numpy())[0]
+        if kind == "state":
+            # 枚举：一条 1px 横线，按值上色；颜色稳定的长段才加 <> 与名称——
+            # 抖动段就是一条花花绿绿的细线，不标不划，一眼能看出"这里在变"
+            paint = color_of[key]
+            seg = []
+            colors = []
+            ticks = []  # 比 1px 还短的段：横向糊成一片没意义，改画竖齿（"这里在跳"）
+            for a, b, val in runs:
+                bb = b if b > a else a + px
+                color = paint.get(val, "0.65")
+                if bb - a < 1.5 * px:
+                    ticks.append(((a + bb) / 2, color))
+                    continue
+                seg.append([(a, 0.35), (bb, 0.35)])
+                colors.append(color)
+                if wide and bb - a > wide:
+                    cuts.update((a, bb))
+                    _stable_ends(ax, a, bb, 0.35, color, span)
+                    ax.text((a + bb) / 2, 0.8, payload.get(val, str(val)),
+                            ha="center", va="center", fontsize=6,
+                            bbox={"facecolor": "white", "edgecolor": "none", "pad": 0.8})
+            if seg:
+                ax.add_collection(LineCollection(seg, colors=colors, linewidths=0.6))
+            if ticks:
+                # 竖齿保留每拍的颜色，密集时读作"噪声带"而不是某个新状态色
+                ax.scatter([x for x, _ in ticks], [0.35] * len(ticks),
+                           marker="|", s=9, c=[c for _, c in ticks],
+                           linewidths=0.7, zorder=3)
+            # 图例横排在泳道右侧空白：一行放完，不占图内空间也不撑高泳道
+            handles = [Patch(facecolor=paint[v], edgecolor="none", label=payload[v])
+                       for v in sorted(payload) if v in paint]
+            if handles:
+                ax.legend(handles=handles, loc="center left", bbox_to_anchor=(1.004, 0.5),
+                          frameon=False, fontsize=5.5, handlelength=0.8, handleheight=0.6,
+                          ncol=len(handles), borderaxespad=0.0, columnspacing=0.7,
+                          handletextpad=0.35, borderpad=0.0)
+            continue
+        # 颜色：3px 色带，先画一条更粗的黑线当上下边，再压色线——1px 边框会把颜色吃光；
+        # 断采处两条都不画，空白 + 两侧黑边收口，才不会把断口误认成白色数据
+        groups: list[list[float]] = []
+        for a, b, _val in runs:
+            bb = b if b > a else a + max(span * 0.001, 0.001)
+            if groups and a <= groups[-1][1] + 1e-12:
+                groups[-1][1] = bb
+            else:
+                groups.append([a, bb])
+        if groups:
+            ax.add_collection(LineCollection([[(a, 0.5), (b, 0.5)] for a, b in groups],
+                                             colors="black", linewidths=2.8))
+        if runs:
+            ax.add_collection(LineCollection(
+                [[(a, 0.5), (b if b > a else a + max(span * 0.001, 0.001), 0.5)]
+                 for a, b, _v in runs],
+                colors=[f"#{val & 0xFFFFFF:06x}" for _a, _b, val in runs], linewidths=2.0))
+    # x 轴刻度只挂在数值泳道的最下一条：夹在数值与标记之间，不用滑到底部对时间。
+    # 不带轴名——单位就是秒，刻度数字已经说明一切，轴名只占一行高度
+    if last_unit_ax is not None:
+        # 标记泳道 set_xticks([]) 改的是 sharex 的共享轴，数值泳道也会一起没刻度，
+        # 这里把定位器装回去，刻度只由数值泳道显示
+        last_unit_ax.xaxis.set_major_locator(mticker.AutoLocator())
+        last_unit_ax.tick_params(axis="x", labelbottom=True)
+    elif real:
+        real[-1].tick_params(axis="x", labelbottom=True)
+    # 行高/行距都已经按英寸写死在 height_ratios 里，这里只定四边留白：
+    # tight_layout 会按每个轴的刻度/标签重新分配高度，几十像素的标记泳道它排不下
+    fig.subplots_adjust(left=0.06, right=0.995, top=0.995, bottom=0.02)
+    # 切换线要"画全"：axes 里那段画在本层（压在曲线和文字下面，不糊标签），
+    # 泳道之间的缝另用 figure 级线段补——负 zorder 才画在 axes 之前，
+    # 否则正 zorder 会盖在坐标区上、把每段的标签割断。
+    to_fig = fig.transFigure.inverted()
+    for x in sorted(cuts):
+        for ax in real:
+            ax.axvline(x, color="0.45", linestyle="--", linewidth=0.7, alpha=0.65, zorder=1.2)
+        xf = to_fig.transform(real[0].transData.transform((x, 0)))[0]
+        for upper, lower in zip(real[:-1], real[1:]):
+            fig.add_artist(Line2D(
+                [xf, xf], [lower.get_position().y1, upper.get_position().y0],
+                transform=fig.transFigure, color="0.45", linestyle="--",
+                linewidth=0.7, alpha=0.65, zorder=-10))
+    fig.savefig(target, dpi=120, bbox_inches="tight")
     plt.close(fig)
 
 
-def _mon_unit(p: Proto, idx: int) -> str:
-    """监控项单位（目录里带的，如 V / A / pct）；查不到返回空串。"""
-    c = p.column(CmdPost.MonitorColumn).table.get(idx)
-    return c.unit if c else ""
+def _stable_ends(ax, a: float, b: float, y: float, color: str, span: float, size: float = 7.0) -> None:
+    """稳定带两端：左端 <、右端 >，和上下贯穿的虚线一起圈出"这一段没变过"。
+
+    用 annotate 而不是 marker：marker 是以中心点定位的，三角尖会偏出半个箭头宽，
+    看起来没对齐虚线；annotate 的箭头尖正好落在 xy 上，与 a / b 严格重合。
+    只画在稳定段上：抖动段每秒几十次切换，端点多到糊成一片，反而遮住颜色本身。
+    """
+    d = span * 0.004  # 只留够画箭头的一小段杆，杆与横线同色，看不出接缝
+    ax.annotate("", xy=(a, y), xytext=(a + d, y),
+                arrowprops={"arrowstyle": "-|>", "color": color, "linewidth": 0.6,
+                            "mutation_scale": size, "shrinkA": 0, "shrinkB": 0},
+                zorder=4)
+    ax.annotate("", xy=(b, y), xytext=(b - d, y),
+                arrowprops={"arrowstyle": "-|>", "color": color, "linewidth": 0.6,
+                            "mutation_scale": size, "shrinkA": 0, "shrinkB": 0},
+                zorder=4)
+
+
+def _value_runs(t, values) -> tuple[list[tuple[float, float, int]], set[float]]:
+    """取值序列 → ([(起, 止, 整数值)], 取值变化时刻集合)；缺样本（NaN）不成段。
+
+    连续同一个值算一段；中间夹 NaN 就断开，恢复后另起一段——那段本来就没采到，
+    不该被一条线连过去，也不该继承前一状态。枚举与颜色共用。
+    """
+    runs: list[tuple[float, float, int]] = []
+    cuts: set[float] = set()
+    n = len(values)
+    i = 0
+    while i < n:
+        if numpy.isnan(values[i]):
+            i += 1
+            continue
+        val = int(values[i])
+        j = i + 1
+        while j < n and not numpy.isnan(values[j]) and int(values[j]) == val:
+            j += 1
+        runs.append((t[i], t[j] if j < n else t[-1], val))
+        if i > 0:
+            cuts.add(float(t[i]))
+        i = j
+    return runs, cuts
+
+
+def _mon_item(p: Proto, name: str) -> "Proto.Store.MonItem | None":
+    """按名字取监控项（导出/作图用）；目录里没有这个名字返回 None。"""
+    idx = _name_index(_table(p, CmdPost.MonitorColumn), name)
+    return None if idx is None else _table(p, CmdPost.MonitorColumn).get(idx)
+
